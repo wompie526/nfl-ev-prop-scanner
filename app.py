@@ -56,7 +56,6 @@ def load_api_key_from_secrets() -> str:
         for k in candidate_keys:
             if k in st.secrets and str(st.secrets[k]).strip():
                 return str(st.secrets[k]).strip()
-        # Fallback: if there is only one secret stored, use its value
         if len(st.secrets) == 1:
             only_val = list(st.secrets.values())[0]
             if isinstance(only_val, str) and only_val.strip():
@@ -453,7 +452,9 @@ def scan_nfl_props(
         params={"apiKey": api_key, "commenceTimeFrom": time_from, "commenceTimeTo": time_to},
         timeout=15
     )
-    events_resp.raise_for_status()
+    if events_resp.status_code != 200:
+        raise RuntimeError(f"Odds API returned status {events_resp.status_code}: {events_resp.text[:200]}")
+
     events = events_resp.json()
     credits_left = events_resp.headers.get("x-requests-remaining", credits_left)
 
