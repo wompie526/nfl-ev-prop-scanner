@@ -22,8 +22,8 @@ st.title("🏈 NFL +EV Player Prop Scanner, Matchups & CLV Tracker")
 
 LOG_FILE = "nfl_ev_log.csv"
 ODDS_API_BASE = "https://" + "api" + ".the-odds-api.com"
-
 LEAGUE_AVG_TEAM_TOTAL = 22.5
+MAX_PROP_LEAD_HOURS = 48  # Credit-saver: skip per-game prop calls for games >48h away
 
 TEAM_NAME_TO_ABBR = {
     "Arizona Cardinals": "ARI", "Atlanta Falcons": "ATL", "Baltimore Ravens": "BAL",
@@ -51,7 +51,6 @@ MARKET_TO_STAT = {
 # --- 0. SECRETS & API KEY LOADER ---
 
 def load_api_key_from_secrets() -> str:
-    """Checks common secret key names in st.secrets and environment variables."""
     candidate_keys = ["ODDS_API_KEY", "odds_api_key", "API_KEY", "api_key", "THE_ODDS_API_KEY"]
     try:
         for k in candidate_keys:
@@ -367,7 +366,7 @@ def evaluate_bet(
         "stake": round(stake, 2)
     }
 
-# --- 4. LIVE ODDS API SCANNER ---
+# --- 4. LIVE ODDS API SCANNER (WITH CREDIT-SAVER GUARDRAILS) ---
 
 def fetch_game_lines(api_key: str, time_from: str, time_to: str) -> tuple[dict, str]:
     resp = requests.get(
@@ -440,9 +439,10 @@ def scan_nfl_props(
     player_profiles: dict,
     norm_index: dict,
     def_multipliers: dict
-) -> tuple[list[dict], list[dict], str]:
+) -> tuple[list[dict], list[dict], str, int]:
     now_utc = datetime.now(timezone.utc)
     cutoff_utc = now_utc + timedelta(hours=hours_ahead)
+    prop_cutoff_utc = now_utc + timedelta(hours=MAX_PROP_LEAD_HOURS)
     time_from = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
     time_to = cutoff_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -461,6 +461,7 @@ def scan_nfl_props(
 
     opportunities = []
     slate_games = []
+    skipped_far_games = 0
     markets_str = ",".join(markets)
 
     for event in events:
@@ -487,6 +488,23 @@ def scan_nfl_props(
             "away_implied": gl.get("away_implied"),
             "commence_time": commence_time
         })
+
+        # Credit-saver: skip per-game prop queries if kickoff is >48h away
+        if commence_time:
+            try:
+                kickoff_dt = datetime.fromisoformat(commence_time.replace("Z", "+00:00"))
+                if kickoff_dt > prop_cutoff_utc:
+                    skipped_far_games += 1
+                    continue
+            except Exception:
+                pass
+
+        # Credit-saver: stop before exhausting last 10 credits
+        try:
+            if int(credits_left) <= 10:
+                break
+        except Exception:
+            pass
 
         odds_resp = requests.get(
             f"{ODDS_API_BASE}/v4/sports/americanfootball_nfl/events/{event_id}/odds",
@@ -581,7 +599,7 @@ def scan_nfl_props(
                         **res
                     })
 
-    return sorted(opportunities, key=lambda x: x["ev_pct"], reverse=True), slate_games, str(credits_left)
+    return sorted(opportunities, key=lambda x: x["ev_pct"], reverse=True), slate_games, str(credits_left), skipped_far_games
 
 # --- 5. CSV LOGGING & CLV HELPERS ---
 
@@ -705,7 +723,13 @@ with st.sidebar:
         api_key = st.text_input("The Odds API Key", type="password").strip()
 
     nfl_season = st.number_input("NFL Season Year", min_value=2020, max_value=2030, value=2026)
-    hours_ahead = st.slider("Scan Window (Hours Ahead)", min_value=2, max_value=168, value=168)
+    hours_ahead = st.slider(
+        "Scan Window (Hours Ahead)",
+        min_value=2,
+        max_value=168,
+        value=24,
+        help="Credit-saver: Props are only queried for games kicking off within 48 hours."
+    )
 
     st.subheader("Model & Sharp Blending")
     require_pinnacle = st.checkbox("Require Pinnacle Sharp Line", value=True)
@@ -753,7 +777,7 @@ with tab_scanner:
         run_scan = st.button("🚀 Scan Live NFL Slate", type="primary", use_container_width=True)
     with col2:
         key_status = "Secrets Active" if secret_key else "Manual Key"
-        st.caption(f"API Key: **{key_status}** | Credits Remaining: **{st.session_state['credits_left']}** | Regions: `us,eu`")
+        st.caption(f"API Key: **{key_status}** | Credits Remaining: **{st.session_state['credits_left']}** | Credit-Saver: **48h Prop Cap Active**")
 
     if run_scan:
         if not api_key:
@@ -761,7 +785,7 @@ with tab_scanner:
         else:
             with st.spinner("Fetching spreads/totals, live props & computing matchup projections..."):
                 try:
-                    plays, games, credits = scan_nfl_props(
+                    plays, games, credits, skipped = scan_nfl_props(
                         api_key=api_key,
                         bankroll=bankroll,
                         hours_ahead=hours_ahead,
@@ -781,7 +805,8 @@ with tab_scanner:
                     st.session_state["slate_games"] = games
                     st.session_state["credits_left"] = credits
                     if not plays:
-                        st.warning(f"Connected! Found {len(games)} upcoming game(s), but 0 props met your current Minimum EV% / Pinnacle filters right now.")
+                        skip_note = f" (skipped {skipped} game(s) >48h away to save credits)" if skipped else ""
+                        st.warning(f"Connected! Found {len(games)} game(s){skip_note}, but 0 props met your current Minimum EV% / Pinnacle filters right now.")
                 except Exception as e:
                     st.error(f"API Error: {e}")
 
