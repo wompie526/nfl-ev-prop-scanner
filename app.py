@@ -21,7 +21,8 @@ st.set_page_config(page_title="NFL +EV Prop Scanner, Matchups & CLV", layout="wi
 st.title("🏈 NFL +EV Player Prop Scanner, Matchups & CLV Tracker")
 
 LOG_FILE = "nfl_ev_log.csv"
-ODDS_API_BASE = "https://" + "the-odds-api.com"
+ODDS_API_BASE = "https://" + "api" + ".the-odds-api.com"
+
 LEAGUE_AVG_TEAM_TOTAL = 22.5
 
 TEAM_NAME_TO_ABBR = {
