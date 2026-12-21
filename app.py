@@ -1,5 +1,6 @@
 import os
 import re
+import time
 import uuid
 import difflib
 import requests
@@ -23,8 +24,9 @@ st.title("🏈 NFL +EV Prop Scanner, PrizePicks & CLV Tracker")
 LOG_FILE = "nfl_ev_log.csv"
 ODDS_API_BASE = "https://" + "api" + ".the-odds-api.com"
 LEAGUE_AVG_TEAM_TOTAL = 22.5
-MAX_PROP_LEAD_HOURS = 48  # Credit-saver: skip per-game prop calls for games >48h away
-PRIZEPICKS_BREAKEVEN = 0.5434  # -119 implied probability for 5-Pick / 6-Pick Flex
+MAX_PROP_LEAD_HOURS = 48
+PRIZEPICKS_BREAKEVEN = 0.5434  # -119 implied probability
+CACHE_TTL_SECONDS = 900        # 15-minute scan cache to prevent duplicate credit burn
 
 TEAM_NAME_TO_ABBR = {
     "Arizona Cardinals": "ARI", "Atlanta Falcons": "ATL", "Baltimore Ravens": "BAL",
@@ -42,10 +44,10 @@ TEAM_NAME_TO_ABBR = {
 
 MARKET_TO_STAT = {
     "player_pass_yds": ("passing_yards", "QB", "normal"),
-    "player_pass_tds": ("passing_tds", "QB", "poisson"),
     "player_rush_yds": ("rushing_yards", "RB", "normal"),
     "player_reception_yds": ("receiving_yards", "WR", "normal"),
     "player_receptions": ("receptions", "WR", "normal"),
+    "player_pass_tds": ("passing_tds", "QB", "poisson"),
     "player_reception_tds": ("receiving_tds", "WR", "poisson"),
 }
 
@@ -380,19 +382,41 @@ def evaluate_sportsbook_bet(
         "stake": round(stake, 2)
     }
 
-# --- 4. LIVE ODDS API SCANNER (SPORTSBOOKS + KALSHI + PRIZEPICKS POOL) ---
+# --- 4. CREDIT-OPTIMIZED ODDS API HELPERS ---
 
-def fetch_game_lines(api_key: str, time_from: str, time_to: str) -> tuple[dict, str]:
+def fetch_upcoming_events_free(api_key: str, hours_ahead: int) -> tuple[list[dict], str]:
+    """Uses the FREE /events endpoint (0 API credits) to list upcoming NFL games."""
+    now_utc = datetime.now(timezone.utc)
+    cutoff_utc = now_utc + timedelta(hours=hours_ahead)
+    time_from = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    time_to = cutoff_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    resp = requests.get(
+        f"{ODDS_API_BASE}/v4/sports/americanfootball_nfl/events",
+        params={"apiKey": api_key, "commenceTimeFrom": time_from, "commenceTimeTo": time_to},
+        timeout=15
+    )
+    if resp.status_code != 200:
+        raise RuntimeError(f"Odds API returned status {resp.status_code}: {resp.text[:200]}")
+
+    credits = resp.headers.get("x-requests-remaining", "N/A")
+    return resp.json(), str(credits)
+
+def fetch_game_lines(api_key: str, time_from: str, time_to: str, event_ids_filter: set[str] | None = None) -> tuple[dict, str]:
+    params = {
+        "apiKey": api_key,
+        "regions": "us,eu",
+        "markets": "spreads,totals",
+        "oddsFormat": "american",
+        "commenceTimeFrom": time_from,
+        "commenceTimeTo": time_to
+    }
+    if event_ids_filter:
+        params["eventIds"] = ",".join(event_ids_filter)
+
     resp = requests.get(
         f"{ODDS_API_BASE}/v4/sports/americanfootball_nfl/odds",
-        params={
-            "apiKey": api_key,
-            "regions": "us,eu",
-            "markets": "spreads,totals",
-            "oddsFormat": "american",
-            "commenceTimeFrom": time_from,
-            "commenceTimeTo": time_to
-        },
+        params=params,
         timeout=15
     )
     credits = resp.headers.get("x-requests-remaining", "N/A")
@@ -452,7 +476,8 @@ def scan_nfl_props(
     divergence_threshold: float,
     player_profiles: dict,
     norm_index: dict,
-    def_multipliers: dict
+    def_multipliers: dict,
+    selected_event_ids: list[str] | None = None
 ) -> tuple[list[dict], list[dict], list[dict], str, int]:
     now_utc = datetime.now(timezone.utc)
     cutoff_utc = now_utc + timedelta(hours=hours_ahead)
@@ -460,26 +485,24 @@ def scan_nfl_props(
     time_from = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
     time_to = cutoff_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    game_lines_map, credits_left = fetch_game_lines(api_key, time_from, time_to)
+    # 1. Free /events call
+    events, credits_left = fetch_upcoming_events_free(api_key, hours_ahead)
+    if selected_event_ids:
+        events = [e for e in events if e["id"] in selected_event_ids]
 
-    events_resp = requests.get(
-        f"{ODDS_API_BASE}/v4/sports/americanfootball_nfl/events",
-        params={"apiKey": api_key, "commenceTimeFrom": time_from, "commenceTimeTo": time_to},
-        timeout=15
-    )
-    if events_resp.status_code != 200:
-        raise RuntimeError(f"Odds API returned status {events_resp.status_code}: {events_resp.text[:200]}")
+    event_id_set = {e["id"] for e in events} if events else None
 
-    events = events_resp.json()
-    credits_left = events_resp.headers.get("x-requests-remaining", credits_left)
+    # 2. Fetch spreads & totals (only if script scaling is enabled)
+    if use_script_scaling and events:
+        game_lines_map, credits_left = fetch_game_lines(api_key, time_from, time_to, event_id_set)
+    else:
+        game_lines_map = {}
 
     opportunities = []
     prizepicks_pool = []
     slate_games = []
     skipped_far_games = 0
     markets_str = ",".join(markets)
-
-    # Include us_ex only if Kalshi is selected so we don't spend extra region credits unnecessarily
     regions_param = "us,eu,us_ex" if "kalshi" in allowed_books else "us,eu"
 
     for event in events:
@@ -583,7 +606,6 @@ def scan_nfl_props(
                 if not prob_info:
                     continue
 
-                # Check PrizePicks (-119 / 54.34% break-even) eligibility
                 pp_edge_pct = round((prob_info["true_prob_raw"] - PRIZEPICKS_BREAKEVEN) * 100, 2)
                 if pp_edge_pct >= 0.5:
                     prizepicks_pool.append({
@@ -600,7 +622,6 @@ def scan_nfl_props(
                         "alert": prob_info["alert"]
                     })
 
-                # Check best available price across target sportsbooks & Kalshi
                 best_book, best_price = None, -99999
                 for b_key, sides in books.items():
                     if b_key == "pinnacle" or b_key not in allowed_books or side not in sides:
@@ -776,7 +797,7 @@ with st.sidebar:
 
     st.subheader("Model & Sharp Blending")
     require_pinnacle = st.checkbox("Require Pinnacle Sharp Line", value=True)
-    use_script_scaling = st.checkbox("Scale by Vegas Implied Team Totals", value=True)
+    use_script_scaling = st.checkbox("Scale by Vegas Implied Team Totals", value=True, help="Uses 1 extra credit per scan to fetch spreads & totals.")
     model_weight = st.slider("Model Weight (%)", min_value=0, max_value=100, value=60) / 100.0
     divergence_thresh = st.slider("Divergence Alert Threshold (%)", min_value=5, max_value=25, value=10) / 100.0
 
@@ -785,10 +806,11 @@ with st.sidebar:
     min_ev = st.slider("Minimum EV (%)", min_value=0.5, max_value=15.0, value=2.0, step=0.5) / 100.0
     max_edge = st.slider("Max Edge Cap (%)", min_value=5.0, max_value=30.0, value=15.0, step=1.0) / 100.0
 
+    # Default to the 4 highest-liquidity yardage/reception markets (8 credits/game instead of 12)
     selected_markets = st.multiselect(
-        "Player Prop Markets",
+        "Player Prop Markets (2 credits each)",
         options=list(MARKET_TO_STAT.keys()),
-        default=list(MARKET_TO_STAT.keys())
+        default=["player_pass_yds", "player_rush_yds", "player_reception_yds", "player_receptions"]
     )
     allowed_books = st.multiselect(
         "Target Sportsbooks & Exchanges",
@@ -814,53 +836,104 @@ if "prizepicks_pool" not in st.session_state:
     st.session_state["prizepicks_pool"] = []
 if "slate_games" not in st.session_state:
     st.session_state["slate_games"] = []
+if "available_events" not in st.session_state:
+    st.session_state["available_events"] = []
 if "credits_left" not in st.session_state:
     st.session_state["credits_left"] = "N/A"
+if "last_scan_ts" not in st.session_state:
+    st.session_state["last_scan_ts"] = 0.0
+if "last_scan_sig" not in st.session_state:
+    st.session_state["last_scan_sig"] = ""
 
 with tab_scanner:
-    col1, col2 = st.columns([1, 3])
-    with col1:
+    # Step A: Free Game Picker (0 API Credits)
+    g_col1, g_col2 = st.columns([1.4, 2.6])
+    with g_col1:
+        if st.button("🔄 Load Games (0 Credits)", use_container_width=True):
+            if not api_key:
+                st.error("No API key found.")
+            else:
+                try:
+                    ev_list, cred = fetch_upcoming_events_free(api_key, hours_ahead)
+                    st.session_state["available_events"] = ev_list
+                    st.session_state["credits_left"] = cred
+                except Exception as e:
+                    st.error(f"Error loading events: {e}")
+
+    with g_col2:
+        ev_options = st.session_state["available_events"]
+        if ev_options:
+            ev_map = {e["id"]: f"{e['away_team']} @ {e['home_team']}" for e in ev_options}
+            picked_ids = st.multiselect(
+                "Pick specific game(s) to scan (leave empty to scan all in window):",
+                options=list(ev_map.keys()),
+                format_func=lambda eid: ev_map[eid]
+            )
+        else:
+            picked_ids = []
+            st.caption("Tip: Tap **Load Games (0 Credits)** to pick a single game on busy Sundays.")
+
+    # Calculate exact estimated credit cost before scanning
+    num_regions = 3 if "kalshi" in allowed_books else 2
+    num_games_est = len(picked_ids) if picked_ids else max(1, len(ev_options))
+    script_cost = 1 if use_script_scaling else 0
+    est_credits = (len(selected_markets) * num_regions * num_games_est) + script_cost
+
+    c_scan, c_force, c_info = st.columns([1.4, 1.1, 2.5])
+    with c_scan:
         run_scan = st.button("🚀 Scan Live NFL Slate", type="primary", use_container_width=True)
-    with col2:
-        key_status = "Secrets Active" if secret_key else "Manual Key"
-        st.caption(f"API Key: **{key_status}** | Credits Remaining: **{st.session_state['credits_left']}** | Credit-Saver: **48h Cap**")
+    with c_force:
+        force_refresh = st.checkbox("Bypass 15m Cache", value=False)
+    with c_info:
+        st.caption(f"Credits Left: **{st.session_state['credits_left']}** | Est. Cost: **~{est_credits} credits**")
 
     if run_scan:
         if not api_key:
             st.error("No API key found. Open Manage app -> Settings -> Secrets and add ODDS_API_KEY = \"your_key\".")
+        elif not selected_markets:
+            st.warning("Select at least one Player Prop Market in the sidebar.")
         else:
-            with st.spinner("Fetching spreads/totals, live props & computing matchup projections..."):
-                try:
-                    plays, pp_pool, games, credits, skipped = scan_nfl_props(
-                        api_key=api_key,
-                        bankroll=bankroll,
-                        hours_ahead=hours_ahead,
-                        model_weight=model_weight,
-                        markets=selected_markets,
-                        allowed_books=allowed_books,
-                        require_pinnacle=require_pinnacle,
-                        use_script_scaling=use_script_scaling,
-                        max_edge_cap=max_edge,
-                        min_ev_pct=min_ev,
-                        divergence_threshold=divergence_thresh,
-                        player_profiles=profiles,
-                        norm_index=norm_index,
-                        def_multipliers=def_mults
-                    )
-                    st.session_state["scan_results"] = plays
-                    st.session_state["prizepicks_pool"] = pp_pool
-                    st.session_state["slate_games"] = games
-                    st.session_state["credits_left"] = credits
-                    if not plays:
-                        skip_note = f" (skipped {skipped} game(s) >48h away to save credits)" if skipped else ""
-                        st.warning(f"Connected! Found {len(games)} game(s){skip_note}, but 0 sportsbook props met your current filters right now.")
-                except Exception as e:
-                    st.error(f"API Error: {e}")
+            scan_sig = f"{hours_ahead}|{model_weight}|{sorted(selected_markets)}|{sorted(allowed_books)}|{require_pinnacle}|{use_script_scaling}|{min_ev}|{max_edge}|{sorted(picked_ids)}"
+            cache_age = time.time() - st.session_state["last_scan_ts"]
+
+            if not force_refresh and scan_sig == st.session_state["last_scan_sig"] and cache_age < CACHE_TTL_SECONDS:
+                mins_ago = int(cache_age // 60)
+                st.info(f"⚡ Loaded cached results from {mins_ago}m ago (**0 credits used**). Check **Bypass 15m Cache** to force a fresh pull.")
+            else:
+                with st.spinner("Scanning live odds & computing matchup projections..."):
+                    try:
+                        plays, pp_pool, games, credits, skipped = scan_nfl_props(
+                            api_key=api_key,
+                            bankroll=bankroll,
+                            hours_ahead=hours_ahead,
+                            model_weight=model_weight,
+                            markets=selected_markets,
+                            allowed_books=allowed_books,
+                            require_pinnacle=require_pinnacle,
+                            use_script_scaling=use_script_scaling,
+                            max_edge_cap=max_edge,
+                            min_ev_pct=min_ev,
+                            divergence_threshold=divergence_thresh,
+                            player_profiles=profiles,
+                            norm_index=norm_index,
+                            def_multipliers=def_mults,
+                            selected_event_ids=picked_ids if picked_ids else None
+                        )
+                        st.session_state["scan_results"] = plays
+                        st.session_state["prizepicks_pool"] = pp_pool
+                        st.session_state["slate_games"] = games
+                        st.session_state["credits_left"] = credits
+                        st.session_state["last_scan_ts"] = time.time()
+                        st.session_state["last_scan_sig"] = scan_sig
+                        if not plays:
+                            skip_note = f" (skipped {skipped} game(s) >48h away to save credits)" if skipped else ""
+                            st.warning(f"Connected! Scanned {len(games)} game(s){skip_note}, but 0 sportsbook props met your current filters right now.")
+                    except Exception as e:
+                        st.error(f"API Error: {e}")
 
     plays = st.session_state["scan_results"]
     if plays:
         df_plays = pd.DataFrame(plays)
-        # Mobile-first column order so key numbers appear without horizontal scrolling
         display_cols = [
             "player", "pick", "best_book", "odds", "ev_pct", "stake",
             "true_prob", "proj_mean", "market", "matchup", "team", "vs_def",
@@ -904,7 +977,6 @@ with tab_prizepicks:
             for l in legs:
                 p_hit *= (l["true_prob"] / 100.0)
 
-            # Standard PrizePicks Power Play multipliers (2-pick: 3x, 3-pick: 5x, 4-pick: 10x, 5-pick: 20x, 6-pick: 37.5x)
             power_mults = {2: 3.0, 3: 5.0, 4: 10.0, 5: 20.0, 6: 37.5}
             mult = power_mults[n_legs]
             power_ev_pct = ((p_hit * mult) - 1.0) * 100
