@@ -21,7 +21,7 @@ st.set_page_config(page_title="NFL +EV Prop Scanner, Matchups & CLV", layout="wi
 st.title("🏈 NFL +EV Player Prop Scanner, Matchups & CLV Tracker")
 
 LOG_FILE = "nfl_ev_log.csv"
-ODDS_API_BASE = "https://api.the-odds-api.com"
+ODDS_API_BASE = "https://the-odds-api.com"
 LEAGUE_AVG_TEAM_TOTAL = 22.5
 
 TEAM_NAME_TO_ABBR = {
@@ -47,10 +47,32 @@ MARKET_TO_STAT = {
     "player_reception_tds": ("receiving_tds", "WR", "poisson"),
 }
 
+# --- 0. SECRETS & API KEY LOADER ---
+
+def load_api_key_from_secrets() -> str:
+    """Checks common secret key names in st.secrets and environment variables."""
+    candidate_keys = ["ODDS_API_KEY", "odds_api_key", "API_KEY", "api_key", "THE_ODDS_API_KEY"]
+    try:
+        for k in candidate_keys:
+            if k in st.secrets and str(st.secrets[k]).strip():
+                return str(st.secrets[k]).strip()
+        # Fallback: if there is only one secret stored, use its value
+        if len(st.secrets) == 1:
+            only_val = list(st.secrets.values())[0]
+            if isinstance(only_val, str) and only_val.strip():
+                return only_val.strip()
+    except Exception:
+        pass
+
+    for k in candidate_keys:
+        env_val = os.environ.get(k, "").strip()
+        if env_val:
+            return env_val
+    return ""
+
 # --- 1. NAME NORMALIZATION & ODDS UTILITIES ---
 
 def normalize_player_name(name: str) -> str:
-    """Standardizes player names (strips periods, suffixes like Jr/Sr/III, extra spaces)."""
     if not name:
         return ""
     cleaned = name.lower().replace(".", "").replace("'", "").replace("-", " ")
@@ -58,7 +80,6 @@ def normalize_player_name(name: str) -> str:
     return " ".join(cleaned.split())
 
 def match_player_profile(raw_name: str, player_profiles: dict, norm_index: dict) -> dict | None:
-    """Resolves a sportsbook player name to an nfl_data_py profile via exact, normalized, or fuzzy match."""
     if raw_name in player_profiles:
         return player_profiles[raw_name]
 
@@ -84,7 +105,6 @@ def decimal_to_american(dec: float) -> int:
     return int(round(-100 / (dec - 1)))
 
 def power_devig(over_odds: int, under_odds: int) -> tuple[float, float]:
-    """Removes vig using the Power method (p_over^k + p_under^k = 1)."""
     p_over = american_to_implied(over_odds)
     p_under = american_to_implied(under_odds)
 
@@ -130,7 +150,6 @@ def load_nfl_analytics_data(season: int) -> tuple[dict, dict, dict, pd.DataFrame
         "receptions", "receiving_tds"
     ]
 
-    # A. Positional Defensive Multipliers (Dampened 50% toward 1.0)
     def_multipliers = defaultdict(lambda: defaultdict(dict))
     for pos in ["QB", "RB", "WR", "TE"]:
         pos_df = df[df["position"] == pos]
@@ -147,7 +166,6 @@ def load_nfl_analytics_data(season: int) -> tuple[dict, dict, dict, pd.DataFrame
                 raw_mult = val / league_avg
                 def_multipliers[pos][col][opp_team] = 0.5 + 0.5 * raw_mult
 
-    # B. Player Profiles with Auto-Team Tracking & Light Recency Weighting (decay=0.94)
     player_profiles = {}
     norm_index = {}
     df = df.sort_values(["player_display_name", "week"])
@@ -182,7 +200,6 @@ def load_nfl_analytics_data(season: int) -> tuple[dict, dict, dict, pd.DataFrame
         if norm_key:
             norm_index[norm_key] = player_name
 
-    # C. Team Offense vs. Defense Efficiency Summary
     team_col = "recent_team" if "recent_team" in df.columns else "team"
     off_team_week = df.groupby([team_col, "week"])[["passing_yards", "rushing_yards"]].sum().reset_index()
     off_summary = off_team_week.groupby(team_col)[["passing_yards", "rushing_yards"]].mean().rename(
@@ -197,7 +214,6 @@ def load_nfl_analytics_data(season: int) -> tuple[dict, dict, dict, pd.DataFrame
     team_eff = off_summary.join(def_summary, how="outer").round(1).reset_index()
     team_eff.rename(columns={team_eff.columns[0]: "Team"}, inplace=True)
 
-    # D. Latest Injury Report Data
     try:
         inj_df = nfl.import_injuries([active_season])
         if not inj_df.empty and "week" in inj_df.columns:
@@ -209,7 +225,6 @@ def load_nfl_analytics_data(season: int) -> tuple[dict, dict, dict, pd.DataFrame
     return player_profiles, norm_index, dict(def_multipliers), team_eff, inj_df
 
 def resolve_teams(profile: dict | None, home_abbr: str, away_abbr: str) -> tuple[str, str]:
-    """Returns (player_team_abbr, opponent_team_abbr)."""
     if not profile:
         return "", ""
     p_team = profile.get("team", "")
@@ -225,11 +240,6 @@ def compute_script_multiplier(
     team_spread: float | None,
     use_script_scaling: bool = True
 ) -> float:
-    """
-    Scales projections based on Vegas Implied Team Total & Spread:
-    - Higher implied team total boosts passing/receiving/TD volume (dampened 35%).
-    - Positive game script (favored teams with spread < 0) slightly boosts rushing volume.
-    """
     if not use_script_scaling or team_implied_total is None:
         return 1.0
 
@@ -252,10 +262,6 @@ def get_model_probability(
     def_multipliers: dict,
     script_mult: float = 1.0
 ) -> tuple[float | None, float | None, float]:
-    """
-    Calculates model win probability and matchup-adjusted projection.
-    Combines positional defense multiplier and Vegas game-script multiplier.
-    """
     if not profile or market_key not in MARKET_TO_STAT:
         return None, None, 1.0
 
@@ -266,7 +272,6 @@ def get_model_probability(
     pos = profile.get("position", default_pos)
     base_mean, base_std = profile[stat_col]
 
-    # Minimum volume filter
     if market_key == "player_pass_yds" and base_mean < 120:
         return None, None, 1.0
     if market_key == "player_pass_tds" and base_mean < 0.65:
@@ -362,14 +367,9 @@ def evaluate_bet(
         "stake": round(stake, 2)
     }
 
-# --- 4. LIVE ODDS API SCANNER (WITH SPREADS & IMPLIED TOTALS) ---
+# --- 4. LIVE ODDS API SCANNER ---
 
 def fetch_game_lines(api_key: str, time_from: str, time_to: str) -> tuple[dict, str]:
-    """
-    Fetches spreads and game totals for all NFL games in the window in 1 API call.
-    Returns {event_id: {"total": float, "home_spread": float, "away_spread": float,
-                        "home_implied": float, "away_implied": float}}.
-    """
     resp = requests.get(
         f"{ODDS_API_BASE}/v4/sports/americanfootball_nfl/odds",
         params={
@@ -690,15 +690,24 @@ def recalculate_profits(df: pd.DataFrame) -> pd.DataFrame:
 
 # --- 6. SIDEBAR CONTROLS ---
 
+secret_key = load_api_key_from_secrets()
+
 with st.sidebar:
     st.header("⚙️ Scanner Configuration")
-    api_key = st.text_input("The Odds API Key", type="password")
+    if secret_key:
+        st.success("🔑 API Key loaded from Streamlit Secrets")
+        override_key = st.text_input("Override API Key (optional)", type="password")
+        api_key = override_key.strip() if override_key.strip() else secret_key
+    else:
+        st.warning("No secret key found. Add ODDS_API_KEY in Streamlit Secrets or paste below:")
+        api_key = st.text_input("The Odds API Key", type="password").strip()
+
     nfl_season = st.number_input("NFL Season Year", min_value=2020, max_value=2030, value=2026)
     hours_ahead = st.slider("Scan Window (Hours Ahead)", min_value=2, max_value=168, value=36)
 
     st.subheader("Model & Sharp Blending")
     require_pinnacle = st.checkbox("Require Pinnacle Sharp Line", value=True)
-    use_script_scaling = st.checkbox("Scale by Vegas Implied Team Totals", value=True, help="Adjusts projections for high-total shootouts and spread game scripts.")
+    use_script_scaling = st.checkbox("Scale by Vegas Implied Team Totals", value=True)
     model_weight = st.slider("Model Weight (%)", min_value=0, max_value=100, value=60) / 100.0
     divergence_thresh = st.slider("Divergence Alert Threshold (%)", min_value=5, max_value=25, value=10) / 100.0
 
@@ -741,32 +750,38 @@ with tab_scanner:
     with col1:
         run_scan = st.button("🚀 Scan Live NFL Slate", type="primary", use_container_width=True)
     with col2:
-        st.caption(f"API Credits Remaining: **{st.session_state['credits_left']}** | Regions: `us,eu` | Implied Totals & Poisson TDs: **Active**")
+        key_status = "Secrets Active" if secret_key else "Manual Key"
+        st.caption(f"API Key: **{key_status}** | Credits Remaining: **{st.session_state['credits_left']}** | Regions: `us,eu`")
 
     if run_scan:
         if not api_key:
-            st.error("Please enter your Odds API key in the sidebar.")
+            st.error("No API key found. Open Manage app -> Settings -> Secrets and add ODDS_API_KEY = \"your_key\".")
         else:
             with st.spinner("Fetching spreads/totals, live props & computing matchup projections..."):
-                plays, games, credits = scan_nfl_props(
-                    api_key=api_key,
-                    bankroll=bankroll,
-                    hours_ahead=hours_ahead,
-                    model_weight=model_weight,
-                    markets=selected_markets,
-                    allowed_books=allowed_books,
-                    require_pinnacle=require_pinnacle,
-                    use_script_scaling=use_script_scaling,
-                    max_edge_cap=max_edge,
-                    min_ev_pct=min_ev,
-                    divergence_threshold=divergence_thresh,
-                    player_profiles=profiles,
-                    norm_index=norm_index,
-                    def_multipliers=def_mults
-                )
-                st.session_state["scan_results"] = plays
-                st.session_state["slate_games"] = games
-                st.session_state["credits_left"] = credits
+                try:
+                    plays, games, credits = scan_nfl_props(
+                        api_key=api_key,
+                        bankroll=bankroll,
+                        hours_ahead=hours_ahead,
+                        model_weight=model_weight,
+                        markets=selected_markets,
+                        allowed_books=allowed_books,
+                        require_pinnacle=require_pinnacle,
+                        use_script_scaling=use_script_scaling,
+                        max_edge_cap=max_edge,
+                        min_ev_pct=min_ev,
+                        divergence_threshold=divergence_thresh,
+                        player_profiles=profiles,
+                        norm_index=norm_index,
+                        def_multipliers=def_mults
+                    )
+                    st.session_state["scan_results"] = plays
+                    st.session_state["slate_games"] = games
+                    st.session_state["credits_left"] = credits
+                    if not plays:
+                        st.warning("Scan finished, but 0 props met your current Minimum EV% / Pinnacle filters right now.")
+                except Exception as e:
+                    st.error(f"API Error: {e}")
 
     plays = st.session_state["scan_results"]
     if plays:
@@ -902,7 +917,7 @@ with tab_clv:
         with b_col1:
             if st.button("🔄 Snapshot Pinnacle Closing Lines"):
                 if not api_key:
-                    st.error("Enter your Odds API key in the sidebar first.")
+                    st.error("No API key configured.")
                 else:
                     count = update_closing_lines(api_key)
                     st.success(f"Updated closing lines for {count} bet(s).")
