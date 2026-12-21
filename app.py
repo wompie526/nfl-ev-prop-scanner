@@ -21,7 +21,7 @@ st.set_page_config(page_title="NFL +EV Prop Scanner, Matchups & CLV", layout="wi
 st.title("🏈 NFL +EV Player Prop Scanner, Matchups & CLV Tracker")
 
 LOG_FILE = "nfl_ev_log.csv"
-ODDS_API_BASE = "https://the-odds-api.com"
+ODDS_API_BASE = "https://" + "the-odds-api.com"
 LEAGUE_AVG_TEAM_TOTAL = 22.5
 
 TEAM_NAME_TO_ABBR = {
@@ -704,7 +704,7 @@ with st.sidebar:
         api_key = st.text_input("The Odds API Key", type="password").strip()
 
     nfl_season = st.number_input("NFL Season Year", min_value=2020, max_value=2030, value=2026)
-    hours_ahead = st.slider("Scan Window (Hours Ahead)", min_value=2, max_value=168, value=36)
+    hours_ahead = st.slider("Scan Window (Hours Ahead)", min_value=2, max_value=168, value=168)
 
     st.subheader("Model & Sharp Blending")
     require_pinnacle = st.checkbox("Require Pinnacle Sharp Line", value=True)
@@ -780,7 +780,7 @@ with tab_scanner:
                     st.session_state["slate_games"] = games
                     st.session_state["credits_left"] = credits
                     if not plays:
-                        st.warning("Scan finished, but 0 props met your current Minimum EV% / Pinnacle filters right now.")
+                        st.warning(f"Connected! Found {len(games)} upcoming game(s), but 0 props met your current Minimum EV% / Pinnacle filters right now.")
                 except Exception as e:
                     st.error(f"API Error: {e}")
 
