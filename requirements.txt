@@ -1,0 +1,6 @@
+streamlit
+requests
+pandas
+numpy
+scipy
+nfl-data-py
