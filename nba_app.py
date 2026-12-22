@@ -21,7 +21,7 @@ ESPN_NBA_BASE = "/".join(["https:/", ".".join(["site", "api", "espn", "com"]), "
 ESPN_COMMON_NBA = "/".join(["https:/", ".".join(["site", "web", "api", "espn", "com"]), "apis", "common", "v3", "sports", "basketball", "nba"])
 ESPN_STANDINGS_URL = "/".join(["https:/", ".".join(["site", "api", "espn", "com"]), "apis", "v2", "sports", "basketball", "nba", "standings"])
 
-MAX_PROP_LEAD_HOURS = 24       # NBA lines open daily; 24h cutoff prevents wasted credits
+MAX_PROP_LEAD_HOURS = 24
 PRIZEPICKS_BREAKEVEN = 0.5434  # -119 implied probability
 CACHE_TTL_SECONDS = 900        # 15-minute scan cache
 
@@ -193,43 +193,66 @@ def load_nba_team_and_rosters() -> tuple[dict, dict, dict, pd.DataFrame]:
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_single_nba_player_profile(athlete_id: str, team_abbr: str) -> dict | None:
-    """Fetches game logs on-demand only for players who appear in active prop lines."""
+    """Fetches game logs on-demand with multi-schema ESPN JSON parsing."""
     headers = {"User-Agent": "Mozilla/5.0"}
     try:
         g_resp = requests.get(f"{ESPN_COMMON_NBA}/athletes/{athlete_id}/gamelog", headers=headers, timeout=10)
         if g_resp.status_code != 200:
             return None
         g_data = g_resp.json()
-        labels, s_types = g_data.get("names", []), g_data.get("seasonTypes", [])
-        if not labels or not s_types:
-            return None
+
+        # ESPN uses either names, labels, or displayNames for stat column headers
+        raw_labels = g_data.get("names") or g_data.get("labels") or g_data.get("displayNames") or []
+        labels = [str(x).upper() for x in raw_labels]
 
         ev_meta = g_data.get("events", {})
-        game_logs, fga_l, fta_l, pts_l = [], [], [], []
-        for sb in s_types:
-            for cat in sb.get("categories", []):
-                for ev_item in cat.get("events", []):
-                    vals = ev_item.get("stats", [])
-                    if len(vals) != len(labels):
-                        continue
-                    rm = dict(zip(labels, vals))
-                    try:
-                        mins = float(str(rm.get("MIN", "0")).split(":")[0])
-                    except Exception:
-                        mins = 0.0
-                    if mins < 8.0:
-                        continue
-                    pts, reb, ast = float(rm.get("PTS", 0) or 0), float(rm.get("REB", 0) or 0), float(rm.get("AST", 0) or 0)
-                    fg3m = float(str(rm.get("3PT", "0-0")).split("-")[0] or 0)
-                    fg_parts = str(rm.get("FG", "0-0")).split("-")
-                    ft_parts = str(rm.get("FT", "0-0")).split("-")
-                    fga = float(fg_parts[1]) if len(fg_parts) > 1 else 0.0
-                    fta = float(ft_parts[1]) if len(ft_parts) > 1 else 0.0
-                    opp_abbr = _norm_espn_abbr(ev_meta.get(str(ev_item.get("eventId", "")), {}).get("opponent", {}).get("abbreviation", ""))
-                    game_logs.append({"opp": opp_abbr, "PTS": pts, "REB": reb, "AST": ast, "PRA": pts + reb + ast, "FG3M": fg3m, "MIN": mins})
-                    fga_l.append(fga); fta_l.append(fta); pts_l.append(pts)
+        event_rows = []
 
-        if len(game_logs) < 3:
+        # Collect event stat arrays regardless of whether nested under seasonTypes or categories
+        for sb in g_data.get("seasonTypes", []):
+            for cat in sb.get("categories", []):
+                cat_labels = [str(x).upper() for x in (cat.get("names") or cat.get("labels") or labels)]
+                for ev_item in cat.get("events", []):
+                    event_rows.append((ev_item, cat_labels))
+
+        if not event_rows:
+            for cat in g_data.get("categories", []):
+                cat_labels = [str(x).upper() for x in (cat.get("names") or cat.get("labels") or labels)]
+                for ev_item in cat.get("events", []):
+                    event_rows.append((ev_item, cat_labels))
+
+        game_logs, fga_l, fta_l, pts_l = [], [], [], []
+        for ev_item, row_labels in event_rows:
+            vals = ev_item.get("stats", [])
+            if not row_labels or len(vals) != len(row_labels):
+                continue
+            rm = dict(zip(row_labels, vals))
+            try:
+                mins = float(str(rm.get("MIN", "0")).split(":")[0])
+            except Exception:
+                mins = 0.0
+            if mins < 8.0:
+                continue
+
+            pts = float(rm.get("PTS", 0) or 0)
+            reb = float(rm.get("REB", 0) or 0)
+            ast = float(rm.get("AST", 0) or 0)
+            fg3_str = str(rm.get("3PT") or rm.get("3PM-3PA") or "0-0")
+            fg_str = str(rm.get("FG") or rm.get("FGM-FGA") or "0-0")
+            ft_str = str(rm.get("FT") or rm.get("FTM-FTA") or "0-0")
+
+            fg3m = float(fg3_str.split("-")[0] or 0)
+            fg_parts = fg_str.split("-")
+            ft_parts = ft_str.split("-")
+            fga = float(fg_parts[1]) if len(fg_parts) > 1 else 0.0
+            fta = float(ft_parts[1]) if len(ft_parts) > 1 else 0.0
+
+            ev_id_str = str(ev_item.get("eventId", ""))
+            opp_abbr = _norm_espn_abbr(ev_meta.get(ev_id_str, {}).get("opponent", {}).get("abbreviation", ""))
+            game_logs.append({"opp": opp_abbr, "PTS": pts, "REB": reb, "AST": ast, "PRA": pts + reb + ast, "FG3M": fg3m, "MIN": mins})
+            fga_l.append(fga); fta_l.append(fta); pts_l.append(pts)
+
+        if len(game_logs) < 2:
             return None
         game_logs.reverse()
         n = len(game_logs)
@@ -824,7 +847,13 @@ with st.sidebar:
     require_pinnacle = st.checkbox("Require Pinnacle Sharp Line", value=True)
 
 roster_lookup, norm_index, team_env, team_df = load_nba_team_and_rosters()
-st.caption(f"📊 ESPN NBA Database: **{len(team_env)} teams** & **{len(roster_lookup)} active players** loaded (0 API credits).")
+sample_status = ""
+if "Trae Young" in roster_lookup:
+    ty_prof = fetch_single_nba_player_profile(roster_lookup["Trae Young"]["id"], roster_lookup["Trae Young"]["team"])
+    if ty_prof:
+        sample_status = f" | Live Check (Trae Young): **{ty_prof['recent_mpg']} MPG, {ty_prof['usg_pct']}% USG**"
+st.caption(f"📊 ESPN NBA Database: **{len(team_env)} teams** & **{len(roster_lookup)} active players** loaded (0 API credits){sample_status}.")
+
 st.session_state.setdefault("nba_events", [])
 st.session_state.setdefault("nba_cache", {})
 
