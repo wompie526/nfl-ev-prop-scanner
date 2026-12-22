@@ -170,10 +170,18 @@ def load_nba_team_and_rosters() -> tuple[dict, dict, dict, pd.DataFrame]:
 
             r_resp = requests.get(f"{ESPN_NBA_BASE}/teams/{tid}/roster", headers=headers, timeout=10)
             if r_resp.status_code == 200:
-                for ath in r_resp.json().get("athletes", []):
-                    aid, fname = ath.get("id"), ath.get("fullName", "")
+                athletes = r_resp.json().get("athletes", [])
+                flat_athletes = []
+                for entry in athletes:
+                    if "items" in entry:
+                        flat_athletes.extend(entry["items"])
+                    else:
+                        flat_athletes.append(entry)
+                for ath in flat_athletes:
+                    aid = ath.get("id")
+                    fname = ath.get("fullName") or ath.get("displayName") or ""
                     if aid and fname:
-                        roster_lookup[fname] = {"id": aid, "team": abbr}
+                        roster_lookup[fname] = {"id": str(aid), "team": abbr}
                         nk = normalize_player_name(fname)
                         if nk:
                             norm_index[nk] = fname
@@ -816,6 +824,7 @@ with st.sidebar:
     require_pinnacle = st.checkbox("Require Pinnacle Sharp Line", value=True)
 
 roster_lookup, norm_index, team_env, team_df = load_nba_team_and_rosters()
+st.caption(f"📊 ESPN NBA Database: **{len(team_env)} teams** & **{len(roster_lookup)} active players** loaded (0 API credits).")
 st.session_state.setdefault("nba_events", [])
 st.session_state.setdefault("nba_cache", {})
 
