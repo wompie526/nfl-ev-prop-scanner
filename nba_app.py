@@ -17,9 +17,8 @@ st.title("🏀 NBA +EV Prop Scanner, PrizePicks & CLV Tracker")
 
 LOG_FILE = "nba_ev_log.csv"
 ODDS_API_BASE = "https://" + "api" + ".the-odds-api.com"
-ESPN_NBA_BASE = "/".join(["https:/", "espn.com", "apis", "site", "v2", "sports", "basketball", "nba"])
-ESPN_COMMON_NBA = "/".join(["https:/", "espn.com", "apis", "common", "v3", "sports", "basketball", "nba"])
-
+ESPN_NBA_BASE = "/".join(["https:/", ".".join(["site", "api", "espn", "com"]), "apis", "site", "v2", "sports", "basketball", "nba"])
+ESPN_COMMON_NBA = "/".join(["https:/", ".".join(["site", "web", "api", "espn", "com"]), "apis", "common", "v3", "sports", "basketball", "nba"])
 
 
 MAX_PROP_LEAD_HOURS = 24       # NBA lines open daily; 24h cutoff prevents wasted credits
