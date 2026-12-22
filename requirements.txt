@@ -4,3 +4,4 @@ pandas
 numpy
 scipy
 nfl-data-py
+nba_api
