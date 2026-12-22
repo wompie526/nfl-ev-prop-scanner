@@ -487,7 +487,7 @@ def evaluate_sportsbook_bet(
         "stake": round(stake, 2)
     }
 
-# --- 4. CREDIT-OPTIMIZED ODDS API HELPERS ---
+# --- 4. CREDIT-OPTIMIZED ODDS API HELPERS & CONFIDENCE BADGE ---
 
 def fetch_upcoming_events_free(api_key: str, hours_ahead: int) -> tuple[list[dict], str]:
     now_utc = datetime.now(timezone.utc)
@@ -565,6 +565,7 @@ def fetch_game_lines(api_key: str, time_from: str, time_to: str, event_ids_filte
         }
 
     return game_lines, str(credits)
+
 def get_confidence_badge(
     true_prob: float,
     ev_or_pp_edge: float,
@@ -576,7 +577,6 @@ def get_confidence_badge(
     if is_outlier or "⚠️" in alert:
         return "⚠️ Low"
 
-    # Extract hit percentage from strings like "4/5 (80%) vs Soft Def"
     hit_pct = None
     m = re.search(r"\((\d+)%\)", sim_def_hit)
     if m and not sim_def_hit.startswith("0/0"):
@@ -591,7 +591,6 @@ def get_confidence_badge(
     if strong_edge and strong_history:
         return "🔥 High"
     return "✅ Medium"
-
 def run_prop_scanner(
     api_key: str,
     bankroll: float,
@@ -709,13 +708,15 @@ def run_prop_scanner(
 
                 pp_edge = round((p_info["true_prob_raw"] - PRIZEPICKS_BREAKEVEN) * 100, 2)
                 is_pp_out = pp_edge > (max_edge_cap * 100)
+                pp_alert = "⚠️ Outlier — Check Injury/Line" if is_pp_out else p_info["alert"]
                 if p_info["true_prob_raw"] >= min_pp_prob:
+                    pp_conf = get_confidence_badge(p_info["true_prob"], pp_edge, sim_hit, pp_alert, is_pp_out, is_prizepicks=True)
                     prizepicks_pool.append({
-                        "event_id": ev_id, "player": pl, "pick": f"{sd} {pt}",
+                        "event_id": ev_id, "player": pl, "pick": f"{sd} {pt}", "confidence": pp_conf,
                         "market": MARKET_LABELS.get(mk, mk), "true_prob": p_info["true_prob"],
                         "pp_edge_pct": pp_edge, "proj_mean": proj_val, "sim_def_hit": sim_hit,
                         "matchup": matchup, "source": p_info["source"], "is_outlier": is_pp_out,
-                        "alert": "⚠️ Outlier — Check Injury/Line" if is_pp_out else p_info["alert"]
+                        "alert": pp_alert
                     })
 
                 best_bk, best_pr = None, -99999
@@ -727,17 +728,19 @@ def run_prop_scanner(
 
                 ev_res = evaluate_sportsbook_bet(p_info, best_pr, bankroll, best_bk, 0.25, max_edge_cap, min_ev_pct)
                 if ev_res:
+                    bk_conf = get_confidence_badge(ev_res["true_prob"], ev_res["ev_pct"], sim_hit, ev_res["alert"], ev_res["is_outlier"], is_prizepicks=False)
                     opportunities.append({
                         "event_id": ev_id, "commence_time": kickoff, "matchup": matchup,
                         "player": pl, "team": t_abbr or "N/A", "vs_def": o_abbr or "N/A",
                         "market": mk, "market_label": MARKET_LABELS.get(mk, mk),
-                        "side": sd, "point": pt, "pick": f"{sd} {pt}",
+                        "side": sd, "point": pt, "pick": f"{sd} {pt}", "confidence": bk_conf,
                         "proj_mean": proj_val, "sim_def_hit": sim_hit,
                         "best_book": best_bk, "odds": best_pr, **ev_res
                     })
 
-    opportunities.sort(key=lambda x: x["ev_pct"], reverse=True)
-    prizepicks_pool.sort(key=lambda x: x["true_prob"], reverse=True)
+    conf_rank = {"🔥 High": 0, "✅ Medium": 1, "⚠️ Low": 2}
+    opportunities.sort(key=lambda x: (conf_rank.get(x["confidence"], 1), -x["ev_pct"]))
+    prizepicks_pool.sort(key=lambda x: (conf_rank.get(x["confidence"], 1), -x["true_prob"]))
     return opportunities, prizepicks_pool, slate_games, str(credits_left), skipped_far, filtered_backups
 
 # --- 5. CSV LOGGING & CLV HELPERS ---
@@ -822,7 +825,7 @@ def recalculate_profits(df: pd.DataFrame) -> pd.DataFrame:
 def build_diversified_5pick_slip(pool: list[dict], max_legs: int = 5) -> list[dict]:
     slip, used_p, used_g = [], set(), set()
     for leg in pool:
-        if leg.get("is_outlier"):
+        if leg.get("is_outlier") or leg.get("confidence") == "⚠️ Low":
             continue
         p, g = leg["player"], leg.get("event_id", leg["matchup"])
         if p not in used_p and g not in used_g:
@@ -915,7 +918,7 @@ if st.button("🚀 2. Run +EV Prop Scan", type="primary", use_container_width=Tr
             st.info("⚡ Loaded from 15-minute cache (0 API credits used).")
             st.session_state["last_scan"] = hit["data"]
         else:
-            with st.spinner("Scanning lines, usage floors & similar defense hit rates..."):
+            with st.spinner("Scanning lines, usage floors, confidence tiers & similar defense hit rates..."):
                 try:
                     opps, pp_p, s_g, creds, skip_f, filt_b = run_prop_scanner(
                         api_key, bankroll, hours_ahead, model_weight, selected_markets, selected_books,
@@ -937,6 +940,8 @@ if scan_data:
     m3.metric("Backups Filtered", scan_data["filtered_backups"])
     m4.metric("API Credits Left", scan_data["credits"])
 
+st.caption("**Confidence Legend:** 🔥 **High** (56.5%+ Prob / +5% Net EV, 50%+ Sim Def Hit, No Alerts) | ✅ **Medium** (Clears +EV Floor) | ⚠️ **Low** (Outlier, Sharp Gap, or <40% Sim Def Hit)")
+
 tab_pp, tab_kalshi, tab_matchup, tab_clv = st.tabs([
     "🎯 PrizePicks 5-Pick Flex", "📈 Kalshi & Sportsbook +EV", "🏟️ Matchups & Injuries", "📒 CLV & Profit"
 ])
@@ -949,9 +954,9 @@ with tab_pp:
         slip = build_diversified_5pick_slip(scan_data["pp_pool"], 5)
         if slip:
             st.markdown("#### Auto-Built Diversified Slip (One Player, One Game)")
-            st.dataframe(pd.DataFrame(slip)[["player", "pick", "market", "true_prob", "pp_edge_pct", "proj_mean", "sim_def_hit", "matchup", "alert"]], use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame(slip)[["confidence", "player", "pick", "market", "true_prob", "pp_edge_pct", "proj_mean", "sim_def_hit", "matchup", "alert"]], use_container_width=True, hide_index=True)
         st.markdown("#### All Qualifying Legs")
-        st.dataframe(pd.DataFrame(scan_data["pp_pool"])[["player", "pick", "market", "true_prob", "pp_edge_pct", "proj_mean", "sim_def_hit", "matchup", "source", "alert"]], use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(scan_data["pp_pool"])[["confidence", "player", "pick", "market", "true_prob", "pp_edge_pct", "proj_mean", "sim_def_hit", "matchup", "source", "alert"]], use_container_width=True, hide_index=True)
 
 with tab_kalshi:
     st.subheader("Kalshi Contracts & Sportsbook +EV")
@@ -959,12 +964,12 @@ with tab_kalshi:
         st.info("Run a scan to view Kalshi and sportsbook +EV edges.")
     else:
         opps = scan_data["opps"]
-        k_plays = [o for o in opps if o["best_book"] == "kalshi" and not o.get("is_outlier")]
+        k_plays = [o for o in opps if o["best_book"] == "kalshi" and not o.get("is_outlier") and o.get("confidence") != "⚠️ Low"]
         if k_plays:
             tk = k_plays[0]
-            st.success(f"💎 **Kalshi Top Conviction Play:** **{tk['player']} {tk['pick']}** ({tk['market_label']}) — True Prob: **{tk['true_prob']}%** vs Kalshi: **{tk['book_implied']}%** | Net +EV: **+{tk['ev_pct']}%** | vs Sim Def: **{tk['sim_def_hit']}**")
-        st.dataframe(pd.DataFrame(opps)[["player", "pick", "market_label", "best_book", "odds", "true_prob", "book_implied", "ev_pct", "proj_mean", "sim_def_hit", "matchup", "alert"]], use_container_width=True, hide_index=True)
-        labels = [f"{i+1}. {o['player']} {o['pick']} ({o['best_book']} @ {o['odds']}) | +{o['ev_pct']}% EV" for i, o in enumerate(opps)]
+            st.success(f"💎 **Kalshi Top Conviction Play ({tk['confidence']}):** **{tk['player']} {tk['pick']}** ({tk['market_label']}) — True Prob: **{tk['true_prob']}%** vs Kalshi: **{tk['book_implied']}%** | Net +EV: **+{tk['ev_pct']}%** | vs Sim Def: **{tk['sim_def_hit']}**")
+        st.dataframe(pd.DataFrame(opps)[["confidence", "player", "pick", "market_label", "best_book", "odds", "true_prob", "book_implied", "ev_pct", "proj_mean", "sim_def_hit", "matchup", "alert"]], use_container_width=True, hide_index=True)
+        labels = [f"{i+1}. [{o['confidence']}] {o['player']} {o['pick']} ({o['best_book']} @ {o['odds']}) | +{o['ev_pct']}% EV" for i, o in enumerate(opps)]
         idx = st.selectbox("Log Play to CLV Tracker", range(len(labels)), format_func=lambda i: labels[i])
         if st.button("💾 Log Selected Play"):
             log_play_to_csv(opps[idx], custom_stake=unit_stake)
