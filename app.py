@@ -51,6 +51,15 @@ MARKET_TO_STAT = {
     "player_reception_tds": ("receiving_tds", "WR", "poisson"),
 }
 
+MARKET_LABELS = {
+    "player_pass_yds": "Pass Yds",
+    "player_rush_yds": "Rush Yds",
+    "player_reception_yds": "Rec Yds",
+    "player_receptions": "Receptions",
+    "player_pass_tds": "Pass TDs",
+    "player_reception_tds": "Rec TDs",
+}
+
 # --- 0. SECRETS & API KEY LOADER ---
 
 def load_api_key_from_secrets() -> str:
@@ -125,7 +134,13 @@ def power_devig(over_odds: int, under_odds: int) -> tuple[float, float]:
     k = (low + high) / 2
     return p_over ** k, p_under ** k
 
-# --- 2. NFL_DATA_PY BASELINES, TEAM MATCHING & MATCHUP ENGINE ---
+def estimate_kalshi_fee_pct(implied_prob: float) -> float:
+    """Approximates Kalshi taker fee impact as a percentage of contract payout."""
+    p = max(0.01, min(0.99, implied_prob))
+    fee_dollars = 0.07 * p * (1.0 - p)
+    return round(fee_dollars * 100, 2)
+
+# --- 2. NFL_DATA_PY BASELINES, USAGE FLOORS & MATCHUP ENGINE ---
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_nfl_analytics_data(season: int) -> tuple[dict, dict, dict, pd.DataFrame, pd.DataFrame]:
@@ -184,10 +199,26 @@ def load_nfl_analytics_data(season: int) -> tuple[dict, dict, dict, pd.DataFrame
         pos = active_df["position"].iloc[-1]
         latest_team = active_df["recent_team"].iloc[-1] if "recent_team" in active_df.columns else ""
         n = len(active_df)
-        weights = np.array([0.94 ** (n - 1 - i) for i in range(n)])
+
+        # Recency-weighted stats (heavier weight on recent 3-4 games)
+        weights = np.array([0.88 ** (n - 1 - i) for i in range(n)])
         weights /= weights.sum()
 
-        stats_summary = {"position": pos, "team": latest_team, "games": n}
+        # Recent 4-game opportunity metrics for backup usage floor checks
+        recent_df = active_df.tail(4)
+        avg_attempts = float(recent_df["attempts"].fillna(0).mean()) if "attempts" in recent_df.columns else 0.0
+        avg_carries = float(recent_df["carries"].fillna(0).mean()) if "carries" in recent_df.columns else 0.0
+        avg_targets = float(recent_df["targets"].fillna(0).mean()) if "targets" in recent_df.columns else 0.0
+
+        stats_summary = {
+            "position": pos,
+            "team": latest_team,
+            "games": n,
+            "recent_attempts": round(avg_attempts, 1),
+            "recent_carries": round(avg_carries, 1),
+            "recent_targets": round(avg_targets, 1),
+        }
+
         for col in stat_cols:
             if col not in active_df.columns:
                 continue
@@ -225,6 +256,27 @@ def load_nfl_analytics_data(season: int) -> tuple[dict, dict, dict, pd.DataFrame
         inj_df = pd.DataFrame()
 
     return player_profiles, norm_index, dict(def_multipliers), team_eff, inj_df
+
+def passes_usage_floor(profile: dict | None, market_key: str, strict_floors: bool) -> tuple[bool, str]:
+    """Filters out low-volume backups that skew statistical projection models."""
+    if not strict_floors or not profile:
+        return True, ""
+
+    attempts = profile.get("recent_attempts", 0.0)
+    carries = profile.get("recent_carries", 0.0)
+    targets = profile.get("recent_targets", 0.0)
+
+    if market_key in ("player_pass_yds", "player_pass_tds"):
+        if attempts < 25.0:
+            return False, f"Low pass volume ({attempts} att/g < 25)"
+    elif market_key == "player_rush_yds":
+        if carries < 10.0:
+            return False, f"Low rush volume ({carries} car/g < 10)"
+    elif market_key in ("player_reception_yds", "player_receptions", "player_reception_tds"):
+        if targets < 4.0:
+            return False, f"Low target volume ({targets} tgt/g < 4)"
+
+    return True, ""
 
 def resolve_teams(profile: dict | None, home_abbr: str, away_abbr: str) -> tuple[str, str]:
     if not profile:
@@ -351,6 +403,7 @@ def evaluate_sportsbook_bet(
     prob_info: dict,
     target_odds: int,
     bankroll: float,
+    book_key: str = "",
     kelly_fraction: float = 0.25,
     max_edge_cap: float = 0.15,
     min_ev_pct: float = 0.02
@@ -361,10 +414,19 @@ def evaluate_sportsbook_bet(
     b = dec_odds - 1
 
     prob_edge = true_prob - target_implied
-    ev_pct = (true_prob * b) - (1 - true_prob)
+    raw_ev_pct = (true_prob * b) - (1 - true_prob)
 
-    if ev_pct < min_ev_pct:
+    # Deduct approximate Kalshi exchange fee if evaluating a Kalshi contract
+    fee_pct = estimate_kalshi_fee_pct(target_implied) if book_key == "kalshi" else 0.0
+    net_ev_pct = raw_ev_pct - (fee_pct / 100.0)
+
+    if net_ev_pct < min_ev_pct:
         return None
+
+    is_outlier = net_ev_pct > max_edge_cap
+    alert_text = prob_info["alert"]
+    if is_outlier:
+        alert_text = f"⚠️ Outlier ({round(net_ev_pct*100, 1)}%) — Check Injury/Line"
 
     capped_prob = min(true_prob, target_implied + max_edge_cap)
     full_kelly = ((capped_prob * b) - (1 - capped_prob)) / b
@@ -372,20 +434,20 @@ def evaluate_sportsbook_bet(
 
     return {
         "source": prob_info["source"],
-        "alert": prob_info["alert"],
+        "alert": alert_text,
+        "is_outlier": is_outlier,
         "true_prob": prob_info["true_prob"],
         "sharp_prob": prob_info["sharp_prob"],
         "model_prob": prob_info["model_prob"],
         "book_implied": round(target_implied * 100, 2),
         "edge_pct": round(prob_edge * 100, 2),
-        "ev_pct": round(ev_pct * 100, 2),
+        "ev_pct": round(net_ev_pct * 100, 2),
         "stake": round(stake, 2)
     }
 
 # --- 4. CREDIT-OPTIMIZED ODDS API HELPERS ---
 
 def fetch_upcoming_events_free(api_key: str, hours_ahead: int) -> tuple[list[dict], str]:
-    """Uses the FREE /events endpoint (0 API credits) to list upcoming NFL games."""
     now_utc = datetime.now(timezone.utc)
     cutoff_utc = now_utc + timedelta(hours=hours_ahead)
     time_from = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -471,6 +533,8 @@ def scan_nfl_props(
     allowed_books: list[str],
     require_pinnacle: bool,
     use_script_scaling: bool,
+    strict_usage_floors: bool,
+    min_pp_prob: float,
     max_edge_cap: float,
     min_ev_pct: float,
     divergence_threshold: float,
@@ -478,21 +542,19 @@ def scan_nfl_props(
     norm_index: dict,
     def_multipliers: dict,
     selected_event_ids: list[str] | None = None
-) -> tuple[list[dict], list[dict], list[dict], str, int]:
+) -> tuple[list[dict], list[dict], list[dict], str, int, int]:
     now_utc = datetime.now(timezone.utc)
     cutoff_utc = now_utc + timedelta(hours=hours_ahead)
     prop_cutoff_utc = now_utc + timedelta(hours=MAX_PROP_LEAD_HOURS)
     time_from = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
     time_to = cutoff_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    # 1. Free /events call
     events, credits_left = fetch_upcoming_events_free(api_key, hours_ahead)
     if selected_event_ids:
         events = [e for e in events if e["id"] in selected_event_ids]
 
     event_id_set = {e["id"] for e in events} if events else None
 
-    # 2. Fetch spreads & totals (only if script scaling is enabled)
     if use_script_scaling and events:
         game_lines_map, credits_left = fetch_game_lines(api_key, time_from, time_to, event_id_set)
     else:
@@ -502,6 +564,7 @@ def scan_nfl_props(
     prizepicks_pool = []
     slate_games = []
     skipped_far_games = 0
+    filtered_backups_count = 0
     markets_str = ",".join(markets)
     regions_param = "us,eu,us_ex" if "kalshi" in allowed_books else "us,eu"
 
@@ -577,6 +640,13 @@ def scan_nfl_props(
         for (m_key, player, point), books in grouped.items():
             sharp_prices = books.get("pinnacle", {})
             profile = match_player_profile(player, player_profiles, norm_index)
+
+            # Enforce starter usage floor (snaps/targets/carries/attempts)
+            passed_usage, _ = passes_usage_floor(profile, m_key, strict_usage_floors)
+            if not passed_usage:
+                filtered_backups_count += 1
+                continue
+
             team_abbr, opp_abbr = resolve_teams(profile, home_abbr, away_abbr)
 
             team_imp, team_spr = None, None
@@ -607,11 +677,13 @@ def scan_nfl_props(
                     continue
 
                 pp_edge_pct = round((prob_info["true_prob_raw"] - PRIZEPICKS_BREAKEVEN) * 100, 2)
-                if pp_edge_pct >= 0.5:
+                is_pp_outlier = pp_edge_pct > (max_edge_cap * 100)
+                if prob_info["true_prob_raw"] >= min_pp_prob:
                     prizepicks_pool.append({
+                        "event_id": event_id,
                         "player": player,
                         "pick": f"{side} {point}",
-                        "market": m_key,
+                        "market": MARKET_LABELS.get(m_key, m_key),
                         "true_prob": prob_info["true_prob"],
                         "pp_edge_pct": pp_edge_pct,
                         "proj_mean": proj_mean,
@@ -619,7 +691,8 @@ def scan_nfl_props(
                         "team": team_abbr if team_abbr else "N/A",
                         "vs_def": opp_abbr if opp_abbr else "N/A",
                         "source": prob_info["source"],
-                        "alert": prob_info["alert"]
+                        "is_outlier": is_pp_outlier,
+                        "alert": "⚠️ Outlier — Check Injury/Line" if is_pp_outlier else prob_info["alert"]
                     })
 
                 best_book, best_price = None, -99999
@@ -637,6 +710,7 @@ def scan_nfl_props(
                     prob_info=prob_info,
                     target_odds=best_price,
                     bankroll=bankroll,
+                    book_key=best_book,
                     max_edge_cap=max_edge_cap,
                     min_ev_pct=min_ev_pct
                 )
@@ -652,6 +726,7 @@ def scan_nfl_props(
                         "team_implied": team_imp,
                         "adj_mult": total_mult,
                         "market": m_key,
+                        "market_label": MARKET_LABELS.get(m_key, m_key),
                         "side": side,
                         "point": point,
                         "pick": f"{side} {point}",
@@ -663,7 +738,7 @@ def scan_nfl_props(
 
     opportunities = sorted(opportunities, key=lambda x: x["ev_pct"], reverse=True)
     prizepicks_pool = sorted(prizepicks_pool, key=lambda x: x["true_prob"], reverse=True)
-    return opportunities, prizepicks_pool, slate_games, str(credits_left), skipped_far_games
+    return opportunities, prizepicks_pool, slate_games, str(credits_left), skipped_far_games, filtered_backups_count
 
 # --- 5. CSV LOGGING & CLV HELPERS ---
 
@@ -684,8 +759,9 @@ def load_or_init_log() -> pd.DataFrame:
         return df
     return pd.DataFrame(columns=LOG_COLUMNS)
 
-def log_play_to_csv(play: dict):
+def log_play_to_csv(play: dict, custom_stake: float | None = None):
     df = load_or_init_log()
+    stake_val = custom_stake if custom_stake is not None else play["stake"]
     row = {
         "bet_id": str(uuid.uuid4())[:8],
         "logged_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
@@ -701,7 +777,7 @@ def log_play_to_csv(play: dict):
         "open_sharp_prob": play["sharp_prob"],
         "true_prob": play["true_prob"],
         "ev_pct": play["ev_pct"],
-        "stake": play["stake"],
+        "stake": stake_val,
         "close_pin_side": "",
         "close_pin_opp": "",
         "close_sharp_prob": "",
@@ -772,368 +848,327 @@ def recalculate_profits(df: pd.DataFrame) -> pd.DataFrame:
             df.at[idx, "net_profit"] = 0.0
     return df
 
+def build_diversified_5pick_slip(prizepicks_pool: list[dict], max_legs: int = 5) -> list[dict]:
+    """Enforces One Player, One Game diversification and excludes outlier traps."""
+    slip = []
+    used_players = set()
+    used_games = set()
+
+    for leg in prizepicks_pool:
+        if leg.get("is_outlier"):
+            continue
+        p_name = leg["player"]
+        g_id = leg.get("event_id", leg["matchup"])
+        if p_name in used_players or g_id in used_games:
+            continue
+        slip.append(leg)
+        used_players.add(p_name)
+        used_games.add(g_id)
+        if len(slip) >= max_legs:
+            break
+
+    return slip
+
 # --- 6. SIDEBAR CONTROLS ---
 
-secret_key = load_api_key_from_secrets()
+default_key = load_api_key_from_secrets()
 
 with st.sidebar:
-    st.header("⚙️ Scanner Configuration")
-    if secret_key:
-        st.success("🔑 API Key loaded from Streamlit Secrets")
-        override_key = st.text_input("Override API Key (optional)", type="password")
-        api_key = override_key.strip() if override_key.strip() else secret_key
-    else:
-        st.warning("No secret key found. Add ODDS_API_KEY in Streamlit Secrets or paste below:")
-        api_key = st.text_input("The Odds API Key", type="password").strip()
-
-    nfl_season = st.number_input("NFL Season Year", min_value=2020, max_value=2030, value=2026)
-    hours_ahead = st.slider(
-        "Scan Window (Hours Ahead)",
-        min_value=2,
-        max_value=168,
-        value=24,
-        help="Credit-saver: Props are only queried for games kicking off within 48 hours."
+    st.header("⚙️ Scanner & Bankroll Settings")
+    api_key = st.text_input(
+        "The Odds API Key",
+        value=default_key,
+        type="password",
+        help="Auto-loaded from Streamlit Secrets if configured."
     )
 
-    st.subheader("Model & Sharp Blending")
-    require_pinnacle = st.checkbox("Require Pinnacle Sharp Line", value=True)
-    use_script_scaling = st.checkbox("Scale by Vegas Implied Team Totals", value=True, help="Uses 1 extra credit per scan to fetch spreads & totals.")
-    model_weight = st.slider("Model Weight (%)", min_value=0, max_value=100, value=60) / 100.0
-    divergence_thresh = st.slider("Divergence Alert Threshold (%)", min_value=5, max_value=25, value=10) / 100.0
+    bankroll = st.number_input("Total Bankroll ($)", min_value=5.0, value=10.0, step=5.0)
+    heat_check = st.toggle("🔥 Post-Win Heat Check ($5 Unit)", value=False, help="Switches default slip stake from $2.00 to $5.00 after a win.")
+    unit_stake = 5.0 if heat_check else 2.0
+    st.caption(f"Active Sunday Slip Unit: **${unit_stake:.2f}**")
 
-    st.subheader("Bankroll & Guardrails")
-    bankroll = st.number_input("Bankroll ($)", min_value=10.0, value=1000.0, step=50.0)
-    min_ev = st.slider("Minimum EV (%)", min_value=0.5, max_value=15.0, value=2.0, step=0.5) / 100.0
-    max_edge = st.slider("Max Edge Cap (%)", min_value=5.0, max_value=30.0, value=15.0, step=1.0) / 100.0
+    st.divider()
+    st.subheader("🛡️ Edge & Usage Guardrails")
+    strict_usage_floors = st.checkbox(
+        "Enable Strict Starter Usage Floors",
+        value=True,
+        help="Filters out backups (<25 pass att, <10 carries, or <4 targets/game)."
+    )
+    min_pp_prob_pct = st.slider("PrizePicks Min True Prob (%)", 54.5, 60.0, 55.5, 0.5)
+    min_ev_pct_input = st.slider("Kalshi / Book Min Net +EV (%)", 1.0, 10.0, 4.0, 0.5)
+    max_edge_cap_pct = st.slider("Outlier Sanity Cap (%)", 10.0, 25.0, 15.0, 1.0)
+    model_weight = st.slider("Model vs. Pinnacle Weight", 0.0, 1.0, 0.60, 0.05)
 
-    # Default to the 4 highest-liquidity yardage/reception markets (8 credits/game instead of 12)
+    st.divider()
+    st.subheader("📡 Markets & Books")
     selected_markets = st.multiselect(
-        "Player Prop Markets (2 credits each)",
-        options=list(MARKET_TO_STAT.keys()),
-        default=["player_pass_yds", "player_rush_yds", "player_reception_yds", "player_receptions"]
+        "Prop Markets",
+        options=list(MARKET_LABELS.keys()),
+        default=["player_pass_yds", "player_rush_yds", "player_reception_yds", "player_receptions"],
+        format_func=lambda x: MARKET_LABELS[x]
     )
-    allowed_books = st.multiselect(
-        "Target Sportsbooks & Exchanges",
-        options=["draftkings", "fanduel", "betmgm", "caesars", "betrivers", "espnbet", "fanatics", "kalshi"],
-        default=["draftkings", "fanduel", "betmgm", "caesars", "espnbet"]
+    selected_books = st.multiselect(
+        "Target Platforms",
+        options=["kalshi", "draftkings", "fanduel", "betmgm", "caesars", "hardrockbet", "espnbet", "fanatics"],
+        default=["kalshi", "draftkings", "fanduel"]
+    )
+    hours_ahead = st.slider("Slate Window (Hours Ahead)", 12, 168, 72, 12)
+    use_script_scaling = st.checkbox("Use Vegas Game-Script Scaling", value=True)
+    require_pinnacle = st.checkbox("Require Pinnacle Sharp Line", value=True)
+
+# --- 7. LOAD NFL ANALYTICS & GAME PICKER ---
+
+current_year = datetime.now().year
+player_profiles, norm_index, def_multipliers, team_eff, inj_df = load_nfl_analytics_data(current_year)
+
+if "slate_events" not in st.session_state:
+    st.session_state["slate_events"] = []
+if "scan_cache" not in st.session_state:
+    st.session_state["scan_cache"] = {}
+
+col_top1, col_top2 = st.columns([1, 2])
+with col_top1:
+    if st.button("📋 1. Load Upcoming Games (0 Credits)", use_container_width=True):
+        if not api_key:
+            st.error("Please enter your Odds API key in the sidebar.")
+        else:
+            try:
+                evs, creds = fetch_upcoming_events_free(api_key, hours_ahead)
+                st.session_state["slate_events"] = evs
+                st.success(f"Loaded {len(evs)} games (Credits remaining: {creds})")
+            except Exception as e:
+                st.error(f"Error loading games: {e}")
+
+selected_event_ids = []
+with col_top2:
+    if st.session_state["slate_events"]:
+        event_options = {
+            f"{e['away_team']} @ {e['home_team']} ({e.get('commence_time', '')[:16]} UTC)": e["id"]
+            for e in st.session_state["slate_events"]
+        }
+        chosen_labels = st.multiselect(
+            "Filter Specific Games (leave empty to scan all games within 48h)",
+            options=list(event_options.keys())
+        )
+        selected_event_ids = [event_options[lbl] for lbl in chosen_labels]
+
+# Pre-scan credit cost estimator
+num_games_to_scan = len(selected_event_ids) if selected_event_ids else len(st.session_state["slate_events"])
+est_credits = (1 if use_script_scaling else 0) + (num_games_to_scan * len(selected_markets))
+if num_games_to_scan > 0:
+    st.caption(f"💳 Estimated API cost for this scan: **~{est_credits} credits** (48-hour prop cutoff & 15-min cache active).")
+
+# --- 60-SECOND PRE-BET SUNDAY CHECKLIST ---
+with st.expander("⏱️ 60-Second Pre-Bet Sunday Checklist (Run Before Locking Any Slip)", expanded=False):
+    st.markdown(
+        """
+        1. **Confirm Official Inactives (10s):** Verify player & key teammates/defenders are active on the 90-min pregame report (8:30 AM / 11:30 AM / 3:50 PM PT).
+        2. **Verify Sharp Line Direction (15s):** Confirm Pinnacle is priced at **-125 or shorter** toward your side (or higher than your Kalshi contract price).
+        3. **Check Wind & Weather (10s):** For outdoor games, verify wind is **< 15 mph** and no heavy rain/snow before taking passing or receiving Overs.
+        4. **Audit Slip Exposure (15s):** Follow **One Player, One Slip**—never put the same player across multiple Sunday tickets.
+        5. **Confirm Stake & Slip Type (10s):** Lock in **5-Pick Flex** (54.3% break-even) at **${:.2f}** unit size.
+        """.format(unit_stake)
     )
 
-profiles, norm_index, def_mults, team_eff_df, injuries_df = load_nfl_analytics_data(int(nfl_season))
+# --- RUN PROP SCAN ---
+if st.button("🚀 2. Run +EV Prop Scan", type="primary", use_container_width=True):
+    if not api_key:
+        st.error("Missing API Key. Add `ODDS_API_KEY` to Streamlit Secrets or paste it in the sidebar.")
+    elif not selected_markets:
+        st.warning("Select at least one prop market in the sidebar.")
+    else:
+        cache_key = (
+            tuple(sorted(selected_event_ids)),
+            tuple(sorted(selected_markets)),
+            tuple(sorted(selected_books)),
+            hours_ahead,
+            use_script_scaling,
+            strict_usage_floors,
+            model_weight,
+            min_pp_prob_pct,
+            min_ev_pct_input
+        )
+        now_ts = time.time()
+        cached_entry = st.session_state["scan_cache"].get(cache_key)
 
-# --- 7. MAIN TABS ---
+        if cached_entry and (now_ts - cached_entry["ts"] < CACHE_TTL_SECONDS):
+            st.info("⚡ Loaded results from 15-minute scan cache (0 API credits spent).")
+            st.session_state["last_scan"] = cached_entry["data"]
+        else:
+            with st.spinner("Scanning sharp Pinnacle lines, Kalshi contracts, and NFL usage profiles..."):
+                try:
+                    opps, pp_pool, s_games, creds, skipped_far, filtered_backups = scan_nfl_props(
+                        api_key=api_key,
+                        bankroll=bankroll,
+                        hours_ahead=hours_ahead,
+                        model_weight=model_weight,
+                        markets=selected_markets,
+                        allowed_books=selected_books,
+                        require_pinnacle=require_pinnacle,
+                        use_script_scaling=use_script_scaling,
+                        strict_usage_floors=strict_usage_floors,
+                        min_pp_prob=min_pp_prob_pct / 100.0,
+                        max_edge_cap=max_edge_cap_pct / 100.0,
+                        min_ev_pct=min_ev_pct_input / 100.0,
+                        divergence_threshold=0.10,
+                        player_profiles=player_profiles,
+                        norm_index=norm_index,
+                        def_multipliers=def_multipliers,
+                        selected_event_ids=selected_event_ids or None
+                    )
+                    scan_result = {
+                        "opps": opps,
+                        "pp_pool": pp_pool,
+                        "slate_games": s_games,
+                        "credits": creds,
+                        "skipped_far": skipped_far,
+                        "filtered_backups": filtered_backups
+                    }
+                    st.session_state["scan_cache"][cache_key] = {"ts": now_ts, "data": scan_result}
+                    st.session_state["last_scan"] = scan_result
+                except Exception as e:
+                    st.error(f"Scan failed: {e}")
 
-tab_scanner, tab_prizepicks, tab_matchups, tab_parlay, tab_clv = st.tabs([
-    "🔍 +EV Prop Scanner",
-    "🎯 PrizePicks (-119)",
+# --- 8. DISPLAY TABS ---
+scan_data = st.session_state.get("last_scan")
+
+if scan_data:
+    opps = scan_data["opps"]
+    pp_pool = scan_data["pp_pool"]
+    credits_rem = scan_data["credits"]
+    filtered_backups = scan_data["filtered_backups"]
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Kalshi / Book +EV Plays", len(opps))
+    m2.metric("PrizePicks Qualifiers", len(pp_pool))
+    m3.metric("Low-Volume Traps Filtered", filtered_backups)
+    m4.metric("API Credits Left", credits_rem)
+
+tab_pp, tab_kalshi, tab_matchup, tab_clv = st.tabs([
+    "🎯 PrizePicks 5-Pick Flex Builder",
+    "📈 Kalshi & Sportsbook +EV",
     "🏟️ Matchups & Injuries",
-    "🎟️ $5 Parlay Builder",
-    "📈 CLV Tracker"
+    "📒 CLV & Profit Tracker"
 ])
 
-if "scan_results" not in st.session_state:
-    st.session_state["scan_results"] = []
-if "prizepicks_pool" not in st.session_state:
-    st.session_state["prizepicks_pool"] = []
-if "slate_games" not in st.session_state:
-    st.session_state["slate_games"] = []
-if "available_events" not in st.session_state:
-    st.session_state["available_events"] = []
-if "credits_left" not in st.session_state:
-    st.session_state["credits_left"] = "N/A"
-if "last_scan_ts" not in st.session_state:
-    st.session_state["last_scan_ts"] = 0.0
-if "last_scan_sig" not in st.session_state:
-    st.session_state["last_scan_sig"] = ""
+# --- TAB 1: PRIZEPICKS 5-PICK FLEX BUILDER ---
+with tab_pp:
+    st.subheader(f"PrizePicks 5-Pick Flex Slip (${unit_stake:.2f} Unit | 54.3% Break-Even)")
+    if not scan_data or not scan_data["pp_pool"]:
+        st.info("Run a prop scan to populate PrizePicks 5-Pick Flex qualifiers.")
+    else:
+        pp_pool = scan_data["pp_pool"]
+        auto_slip = build_diversified_5pick_slip(pp_pool, max_legs=5)
 
-with tab_scanner:
-    # Step A: Free Game Picker (0 API Credits)
-    g_col1, g_col2 = st.columns([1.4, 2.6])
-    with g_col1:
-        if st.button("🔄 Load Games (0 Credits)", use_container_width=True):
-            if not api_key:
-                st.error("No API key found.")
+        if auto_slip:
+            st.markdown("#### Auto-Built Diversified 5-Pick Flex (One Player, One Game Rule)")
+            slip_df = pd.DataFrame(auto_slip)[[
+                "player", "pick", "market", "true_prob", "pp_edge_pct", "proj_mean", "matchup", "alert"
+            ]]
+            st.dataframe(slip_df, use_container_width=True, hide_index=True)
+
+            if len(auto_slip) < 5:
+                st.warning(f"Only {len(auto_slip)} distinct games met your {min_pp_prob_pct}% threshold. Expand your game filter or wait for afternoon lines.")
             else:
-                try:
-                    ev_list, cred = fetch_upcoming_events_free(api_key, hours_ahead)
-                    st.session_state["available_events"] = ev_list
-                    st.session_state["credits_left"] = cred
-                except Exception as e:
-                    st.error(f"Error loading events: {e}")
+                avg_prob = np.mean([x["true_prob"] for x in auto_slip])
+                st.success(f"5-Leg Slip Ready | Avg Leg True Prob: **{avg_prob:.1f}%** | Entry: **${unit_stake:.2f}** (10x Sweep = **${unit_stake*10:.2f}**)")
+        else:
+            st.warning("No non-outlier legs cleared your PrizePicks probability threshold.")
 
-    with g_col2:
-        ev_options = st.session_state["available_events"]
-        if ev_options:
-            ev_map = {e["id"]: f"{e['away_team']} @ {e['home_team']}" for e in ev_options}
-            picked_ids = st.multiselect(
-                "Pick specific game(s) to scan (leave empty to scan all in window):",
-                options=list(ev_map.keys()),
-                format_func=lambda eid: ev_map[eid]
+        st.markdown("#### All Qualifying PrizePicks Legs")
+        full_pp_df = pd.DataFrame(pp_pool)[[
+            "player", "pick", "market", "true_prob", "pp_edge_pct", "proj_mean", "matchup", "source", "alert"
+        ]]
+        st.dataframe(full_pp_df, use_container_width=True, hide_index=True)
+
+# --- TAB 2: KALSHI & SPORTSBOOK +EV ---
+with tab_kalshi:
+    st.subheader("Kalshi Contracts & Best Sportsbook +EV Edges")
+    if not scan_data or not scan_data["opps"]:
+        st.info("Run a prop scan to view Kalshi single-contract plays and sportsbook +EV edges.")
+    else:
+        opps = scan_data["opps"]
+        kalshi_plays = [o for o in opps if o["best_book"] == "kalshi" and not o.get("is_outlier")]
+
+        if kalshi_plays:
+            top_k = kalshi_plays[0]
+            st.success(
+                f"💎 **Kalshi Top Single-Contract Conviction Play:** **{top_k['player']} {top_k['pick']}** "
+                f"({top_k['market_label']}) — True Prob: **{top_k['true_prob']}%** vs. Kalshi Implied: **{top_k['book_implied']}%** "
+                f"| Net +EV (After Fees): **+{top_k['ev_pct']}%** | Suggested Standalone Stake: **$1.00–$2.00**"
             )
-        else:
-            picked_ids = []
-            st.caption("Tip: Tap **Load Games (0 Credits)** to pick a single game on busy Sundays.")
 
-    # Calculate exact estimated credit cost before scanning
-    num_regions = 3 if "kalshi" in allowed_books else 2
-    num_games_est = len(picked_ids) if picked_ids else max(1, len(ev_options))
-    script_cost = 1 if use_script_scaling else 0
-    est_credits = (len(selected_markets) * num_regions * num_games_est) + script_cost
+        opps_df = pd.DataFrame(opps)[[
+            "player", "pick", "market_label", "best_book", "odds", "true_prob",
+            "book_implied", "ev_pct", "proj_mean", "matchup", "alert"
+        ]]
+        st.dataframe(opps_df, use_container_width=True, hide_index=True)
 
-    c_scan, c_force, c_info = st.columns([1.4, 1.1, 2.5])
-    with c_scan:
-        run_scan = st.button("🚀 Scan Live NFL Slate", type="primary", use_container_width=True)
-    with c_force:
-        force_refresh = st.checkbox("Bypass 15m Cache", value=False)
-    with c_info:
-        st.caption(f"Credits Left: **{st.session_state['credits_left']}** | Est. Cost: **~{est_credits} credits**")
-
-    if run_scan:
-        if not api_key:
-            st.error("No API key found. Open Manage app -> Settings -> Secrets and add ODDS_API_KEY = \"your_key\".")
-        elif not selected_markets:
-            st.warning("Select at least one Player Prop Market in the sidebar.")
-        else:
-            scan_sig = f"{hours_ahead}|{model_weight}|{sorted(selected_markets)}|{sorted(allowed_books)}|{require_pinnacle}|{use_script_scaling}|{min_ev}|{max_edge}|{sorted(picked_ids)}"
-            cache_age = time.time() - st.session_state["last_scan_ts"]
-
-            if not force_refresh and scan_sig == st.session_state["last_scan_sig"] and cache_age < CACHE_TTL_SECONDS:
-                mins_ago = int(cache_age // 60)
-                st.info(f"⚡ Loaded cached results from {mins_ago}m ago (**0 credits used**). Check **Bypass 15m Cache** to force a fresh pull.")
-            else:
-                with st.spinner("Scanning live odds & computing matchup projections..."):
-                    try:
-                        plays, pp_pool, games, credits, skipped = scan_nfl_props(
-                            api_key=api_key,
-                            bankroll=bankroll,
-                            hours_ahead=hours_ahead,
-                            model_weight=model_weight,
-                            markets=selected_markets,
-                            allowed_books=allowed_books,
-                            require_pinnacle=require_pinnacle,
-                            use_script_scaling=use_script_scaling,
-                            max_edge_cap=max_edge,
-                            min_ev_pct=min_ev,
-                            divergence_threshold=divergence_thresh,
-                            player_profiles=profiles,
-                            norm_index=norm_index,
-                            def_multipliers=def_mults,
-                            selected_event_ids=picked_ids if picked_ids else None
-                        )
-                        st.session_state["scan_results"] = plays
-                        st.session_state["prizepicks_pool"] = pp_pool
-                        st.session_state["slate_games"] = games
-                        st.session_state["credits_left"] = credits
-                        st.session_state["last_scan_ts"] = time.time()
-                        st.session_state["last_scan_sig"] = scan_sig
-                        if not plays:
-                            skip_note = f" (skipped {skipped} game(s) >48h away to save credits)" if skipped else ""
-                            st.warning(f"Connected! Scanned {len(games)} game(s){skip_note}, but 0 sportsbook props met your current filters right now.")
-                    except Exception as e:
-                        st.error(f"API Error: {e}")
-
-    plays = st.session_state["scan_results"]
-    if plays:
-        df_plays = pd.DataFrame(plays)
-        display_cols = [
-            "player", "pick", "best_book", "odds", "ev_pct", "stake",
-            "true_prob", "proj_mean", "market", "matchup", "team", "vs_def",
-            "team_implied", "adj_mult", "model_prob", "sharp_prob", "alert"
+        st.markdown("#### Log a Play to CLV Tracker")
+        play_labels = [
+            f"{i+1}. {o['player']} {o['pick']} ({o['best_book']} @ {o['odds']}) | +{o['ev_pct']}% EV"
+            for i, o in enumerate(opps)
         ]
-        st.dataframe(df_plays[display_cols], use_container_width=True, hide_index=True)
+        chosen_idx = st.selectbox("Select Play to Log", range(len(play_labels)), format_func=lambda i: play_labels[i])
+        if st.button("💾 Log Selected Play to CSV"):
+            log_play_to_csv(opps[chosen_idx], custom_stake=unit_stake)
+            st.success(f"Logged {opps[chosen_idx]['player']} {opps[chosen_idx]['pick']} at ${unit_stake:.2f} stake!")
 
-        st.subheader("💾 Log a Bet to CSV")
-        play_labels = [f"{i}: {p['player']} {p['pick']} ({p['best_book']} {p['odds']}) | EV: +{p['ev_pct']}%" for i, p in enumerate(plays)]
-        selected_idx = st.selectbox("Select play to log:", range(len(play_labels)), format_func=lambda i: play_labels[i])
-        if st.button("Log Selected Play"):
-            log_play_to_csv(plays[selected_idx])
-            st.success(f"Logged {plays[selected_idx]['player']} {plays[selected_idx]['pick']} to {LOG_FILE}!")
-    else:
-        st.info("Click **Scan Live NFL Slate** to fetch +EV player props.")
+# --- TAB 3: MATCHUPS & INJURIES ---
+with tab_matchup:
+    st.subheader("Vegas Game Scripts, Team Efficiency & Injury Report")
+    if scan_data and scan_data["slate_games"]:
+        st.markdown("#### Slate Totals & Implied Team Points")
+        st.dataframe(pd.DataFrame(scan_data["slate_games"]), use_container_width=True, hide_index=True)
 
-with tab_prizepicks:
-    st.subheader("🎯 PrizePicks (-119 Implied) +EV Slip Builder")
-    st.write("In a PrizePicks **5-Pick or 6-Pick Flex**, every leg is priced at an implied **-119 (`54.34%` break-even)**. Match the exact line number in your PrizePicks app before locking in.")
+    if not team_eff.empty:
+        st.markdown("#### Team Passing & Rushing Yards Per Game")
+        st.dataframe(team_eff, use_container_width=True, hide_index=True)
 
-    pp_pool = st.session_state["prizepicks_pool"]
-    if not pp_pool:
-        st.info("Run a scan in the **+EV Prop Scanner** tab first—any prop with a True Hit Probability ≥ 54.8% will appear here automatically (uses 0 extra API credits).")
-    else:
-        df_pp = pd.DataFrame(pp_pool)
-        pp_cols = ["player", "pick", "true_prob", "pp_edge_pct", "proj_mean", "market", "matchup", "source", "alert"]
-        st.dataframe(df_pp[pp_cols], use_container_width=True, hide_index=True)
+    if not inj_df.empty:
+        st.markdown("#### Latest NFL Injury Report")
+        cols_to_show = [c for c in ["team", "full_name", "position", "report_status", "practice_status"] if c in inj_df.columns]
+        st.dataframe(inj_df[cols_to_show], use_container_width=True, hide_index=True)
 
-        st.markdown("### Build a $5 PrizePicks Entry")
-        pp_labels = [f"{p['player']} {p['pick']} ({p['market']}) — True: {p['true_prob']}% (+{p['pp_edge_pct']}% vs -119)" for p in pp_pool]
-        pp_chosen = st.multiselect(
-            "Select 2 to 6 legs (must include at least 2 different teams):",
-            options=range(len(pp_labels)),
-            format_func=lambda i: pp_labels[i]
-        )
-
-        if 2 <= len(pp_chosen) <= 6:
-            legs = [pp_pool[i] for i in pp_chosen]
-            n_legs = len(legs)
-            p_hit = 1.0
-            for l in legs:
-                p_hit *= (l["true_prob"] / 100.0)
-
-            power_mults = {2: 3.0, 3: 5.0, 4: 10.0, 5: 20.0, 6: 37.5}
-            mult = power_mults[n_legs]
-            power_ev_pct = ((p_hit * mult) - 1.0) * 100
-            entry_fee = 5.00
-
-            c1, c2, c3, c4 = st.columns(4)
-            c1.metric("Entry Size", f"{n_legs}-Pick Power")
-            c2.metric("Sweep Probability", f"{p_hit*100:.2f}%")
-            c3.metric("Power Play EV%", f"{power_ev_pct:+.2f}%")
-            c4.metric("$5 Payout", f"${entry_fee * mult:.2f}")
-
-with tab_matchups:
-    st.subheader("🏟️ Offense vs. Defense, Vegas Implied Totals & Injuries")
-
-    if st.session_state["slate_games"]:
-        st.markdown("### Live Slate Spreads & Implied Team Totals")
-        slate_df = pd.DataFrame(st.session_state["slate_games"])[
-            ["matchup", "total", "away_spread", "away_implied", "home_spread", "home_implied"]
-        ]
-        st.dataframe(slate_df, use_container_width=True, hide_index=True)
-
-    all_abbrs = sorted(list(TEAM_NAME_TO_ABBR.values()))
-    m_col1, m_col2 = st.columns(2)
-    with m_col1:
-        away_sel = st.selectbox("Away Team", all_abbrs, index=all_abbrs.index("NE") if "NE" in all_abbrs else 0)
-    with m_col2:
-        home_sel = st.selectbox("Home Team", all_abbrs, index=all_abbrs.index("KC") if "KC" in all_abbrs else 1)
-
-    if not team_eff_df.empty:
-        st.markdown("### 1. Team Offense vs. Defense Efficiency (Yards Per Game)")
-        sub_eff = team_eff_df[team_eff_df["Team"].isin([away_sel, home_sel])]
-        st.dataframe(sub_eff, use_container_width=True, hide_index=True)
-
-    st.markdown("### 2. Positional Defense Vulnerability Multipliers (>1.00 = Soft Defense)")
-    mult_rows = []
-    for offense_team, defense_team in [(away_sel, home_sel), (home_sel, away_sel)]:
-        for pos, stat_col in [
-            ("QB", "passing_yards"), ("QB", "passing_tds"),
-            ("RB", "rushing_yards"),
-            ("WR", "receiving_yards"), ("WR", "receiving_tds"),
-            ("TE", "receiving_yards"), ("TE", "receiving_tds")
-        ]:
-            m_val = def_mults.get(pos, {}).get(stat_col, {}).get(defense_team, 1.0)
-            mult_rows.append({
-                "Offense": offense_team,
-                "Position": pos,
-                "Stat": stat_col,
-                "Opposing_Defense": defense_team,
-                "Matchup_Multiplier": round(m_val, 3),
-                "Edge_Rating": "🟢 Favorable" if m_val >= 1.04 else ("🔴 Tough" if m_val <= 0.96 else "⚪ Neutral")
-            })
-    st.dataframe(pd.DataFrame(mult_rows), use_container_width=True, hide_index=True)
-
-    st.markdown("### 3. Latest Injury Report & Statuses")
-    if not injuries_df.empty and "team" in injuries_df.columns:
-        game_inj = injuries_df[injuries_df["team"].isin([away_sel, home_sel])].copy()
-        keep_cols = [c for c in ["team", "full_name", "position", "report_primary_injury", "report_status", "practice_status"] if c in game_inj.columns]
-        if not game_inj.empty and keep_cols:
-            st.dataframe(game_inj[keep_cols], use_container_width=True, hide_index=True)
-        else:
-            st.info("No reported injuries listed for these two teams in the latest weekly feed.")
-    else:
-        st.info("Injury feed unavailable for the selected season year.")
-
-with tab_parlay:
-    st.subheader("🎟️ $5 +EV Sportsbook Parlay Builder")
-    st.write("Combine 2 to 6 uncorrelated +EV legs (ideally from different games) using a **$5 flat stake cap**.")
-    if not plays:
-        st.info("Run a scan in the **+EV Prop Scanner** tab first to populate eligible legs.")
-    else:
-        parlay_options = [f"{p['player']} {p['pick']} @ {p['odds']} ({p['best_book']}) [True: {p['true_prob']}%]" for p in plays]
-        chosen_indices = st.multiselect(
-            "Select Parlay Legs:",
-            options=range(len(parlay_options)),
-            format_func=lambda i: parlay_options[i]
-        )
-
-        if len(chosen_indices) >= 2:
-            selected_legs = [plays[i] for i in chosen_indices]
-            matchups = [leg["matchup"] for leg in selected_legs]
-            if len(matchups) != len(set(matchups)):
-                st.warning("⚠️ Same-Game Correlation Warning: Two or more legs are from the same game, which alters true joint probability.")
-
-            combined_true_prob = 1.0
-            combined_dec_odds = 1.0
-            for leg in selected_legs:
-                combined_true_prob *= (leg["true_prob"] / 100.0)
-                combined_dec_odds *= american_to_decimal(leg["odds"])
-
-            parlay_american = decimal_to_american(combined_dec_odds)
-            parlay_ev_pct = ((combined_true_prob * (combined_dec_odds - 1)) - (1 - combined_true_prob)) * 100
-            parlay_stake = 5.00
-            potential_payout = round(parlay_stake * combined_dec_odds, 2)
-
-            c1, c2, c3, c4 = st.columns(4)
-            c1.metric("Combined Odds", f"{parlay_american:+d}")
-            c2.metric("True Hit Prob", f"{combined_true_prob*100:.2f}%")
-            c3.metric("Parlay EV%", f"{parlay_ev_pct:+.2f}%")
-            c4.metric("$5 Ticket Payout", f"${potential_payout:.2f}")
-
+# --- TAB 4: CLV & PROFIT TRACKER ---
 with tab_clv:
-    st.subheader("📈 Closing Line Value (CLV) Tracker & Performance Summary")
+    st.subheader("Closing Line Value (CLV) & Bankroll Performance")
+    c_btn1, c_btn2 = st.columns(2)
+    with c_btn1:
+        if st.button("🔄 Fetch Pinnacle Closing Lines", use_container_width=True):
+            if not api_key:
+                st.error("API key required to fetch closing lines.")
+            else:
+                updated = update_closing_lines(api_key)
+                st.success(f"Updated closing lines for {updated} logged bets.")
 
-    if os.path.exists(LOG_FILE):
-        log_df = load_or_init_log()
-
-        total_bets = len(log_df)
-        clv_series = pd.to_numeric(log_df["clv_pct"], errors="coerce").dropna()
-        avg_clv = f"{clv_series.mean():+.2f}%" if not clv_series.empty else "N/A"
-        beat_close_rate = f"{(clv_series > 0).mean() * 100:.1f}%" if not clv_series.empty else "N/A"
-
-        graded = log_df[log_df["result"].astype(str).str.upper().isin(["W", "L"])]
-        win_rate = f"{(graded['result'].astype(str).str.upper() == 'W').mean() * 100:.1f}%" if not graded.empty else "N/A"
-        net_profit = pd.to_numeric(log_df["net_profit"], errors="coerce").fillna(0.0).sum()
-
-        k1, k2, k3, k4, k5 = st.columns(5)
-        k1.metric("Total Bets", total_bets)
-        k2.metric("Average CLV%", avg_clv)
-        k3.metric("Beat Closing Line", beat_close_rate)
-        k4.metric("Graded Win Rate", win_rate)
-        k5.metric("Net Profit", f"${net_profit:+.2f}")
-
-        b_col1, b_col2, b_col3 = st.columns([1.5, 1.5, 2])
-        with b_col1:
-            if st.button("🔄 Snapshot Pinnacle Closing Lines"):
-                if not api_key:
-                    st.error("No API key configured.")
-                else:
-                    count = update_closing_lines(api_key)
-                    st.success(f"Updated closing lines for {count} bet(s).")
-                    st.rerun()
-        with b_col2:
-            csv_bytes = log_df.to_csv(index=False).encode("utf-8")
-            st.download_button(
-                label="⬇️ Download nfl_ev_log.csv",
-                data=csv_bytes,
-                file_name="nfl_ev_log.csv",
-                mime="text/csv"
-            )
-
-        st.caption("Edit the **result** column (`W`, `L`, `P`, or `PENDING`) directly below and click **Save Graded Results** to update profit.")
+    log_df = load_or_init_log()
+    if log_df.empty:
+        st.info("No bets logged yet. Log plays from the Kalshi & Sportsbook +EV tab to track CLV.")
+    else:
         edited_df = st.data_editor(
             log_df,
             use_container_width=True,
             hide_index=True,
             column_config={
-                "result": st.column_config.SelectboxColumn(
-                    "Result",
-                    options=["PENDING", "W", "L", "P"],
-                    required=True
-                )
+                "result": st.column_config.SelectboxColumn("Result", options=["PENDING", "W", "L", "PUSH"])
             }
         )
-        if st.button("💾 Save Graded Results"):
-            updated_df = recalculate_profits(edited_df)
-            updated_df.to_csv(LOG_FILE, index=False)
+        if st.button("💾 Save Grades & Recalculate Profit"):
+            final_df = recalculate_profits(edited_df)
+            final_df.to_csv(LOG_FILE, index=False)
             st.success("Saved graded results and recalculated net profit!")
             st.rerun()
-    else:
-        st.info("No bets logged yet. Use the **+EV Prop Scanner** tab to save bets to `nfl_ev_log.csv`.")
+
+            final_df = recalculate_profits(edited_df)
+            final_df.to_csv(LOG_FILE, index=False)
+            st.success("Saved grades and updated net profit!")
+            log_df = final_df
+
+        graded = log_df[log_df["result"].isin(["W", "L", "PUSH"])]
+        clv_valid = pd.to_numeric(log_df["clv_pct"], errors="coerce").dropna()
+
+        k1, k2, k3 = st.columns(3)
+        k1.metric("Total Logged Bets", len(log_df))
+        k2.metric("Average CLV (%)", f"{clv_valid.mean():.2f}%" if not clv_valid.empty else "N/A")
+        k3.metric("Net Profit ($)", f"${pd.to_numeric(graded['net_profit'], errors='coerce').sum():.2f}")
