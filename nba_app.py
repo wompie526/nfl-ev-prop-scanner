@@ -1,0 +1,966 @@
+import os
+import re
+import time
+import uuid
+import difflib
+import requests
+import numpy as np
+import pandas as pd
+import streamlit as st
+from scipy.stats import norm, poisson
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+
+try:
+    from nba_api.stats.endpoints import (
+        leaguedashplayerstats,
+        leaguedashteamstats,
+        leaguegamelog,
+    )
+    NBA_API_AVAILABLE = True
+except ImportError:
+    NBA_API_AVAILABLE = False
+
+# --- PAGE CONFIG ---
+st.set_page_config(page_title="NBA +EV Prop Scanner, PrizePicks & CLV", layout="wide")
+st.title("🏀 NBA +EV Prop Scanner, PrizePicks & CLV Tracker")
+
+LOG_FILE = "nba_ev_log.csv"
+ODDS_API_BASE = "https://" + "api" + ".the-odds-api.com"
+MAX_PROP_LEAD_HOURS = 24       # NBA lines open daily; 24h cutoff prevents wasted credits
+PRIZEPICKS_BREAKEVEN = 0.5434  # -119 implied probability
+CACHE_TTL_SECONDS = 900        # 15-minute scan cache
+
+NBA_TEAM_TO_ABBR = {
+    "Atlanta Hawks": "ATL", "Boston Celtics": "BOS", "Brooklyn Nets": "BKN",
+    "Charlotte Hornets": "CHA", "Chicago Bulls": "CHI", "Cleveland Cavaliers": "CLE",
+    "Dallas Mavericks": "DAL", "Denver Nuggets": "DEN", "Detroit Pistons": "DET",
+    "Golden State Warriors": "GSW", "Houston Rockets": "HOU", "Indiana Pacers": "IND",
+    "Los Angeles Clippers": "LAC", "Los Angeles Lakers": "LAL", "Memphis Grizzlies": "MEM",
+    "Miami Heat": "MIA", "Milwaukee Bucks": "MIL", "Minnesota Timberwolves": "MIN",
+    "New Orleans Pelicans": "NOP", "New York Knicks": "NYK", "Oklahoma City Thunder": "OKC",
+    "Orlando Magic": "ORL", "Philadelphia 76ers": "PHI", "Phoenix Suns": "PHX",
+    "Portland Trail Blazers": "POR", "Sacramento Kings": "SAC", "San Antonio Spurs": "SAS",
+    "Toronto Raptors": "TOR", "Utah Jazz": "UTA", "Washington Wizards": "WAS"
+}
+
+MARKET_TO_STAT = {
+    "player_points": ("PTS", "normal"),
+    "player_rebounds": ("REB", "normal"),
+    "player_assists": ("AST", "normal"),
+    "player_points_rebounds_assists": ("PRA", "normal"),
+    "player_threes": ("FG3M", "poisson"),
+}
+
+MARKET_LABELS = {
+    "player_points": "Points",
+    "player_rebounds": "Rebounds",
+    "player_assists": "Assists",
+    "player_points_rebounds_assists": "PRA",
+    "player_threes": "3-Pointers",
+}
+
+# --- 0. SECRETS & API KEY LOADER ---
+
+def load_api_key_from_secrets() -> str:
+    candidate_keys = ["ODDS_API_KEY", "odds_api_key", "API_KEY", "api_key", "THE_ODDS_API_KEY"]
+    try:
+        for k in candidate_keys:
+            if k in st.secrets and str(st.secrets[k]).strip():
+                return str(st.secrets[k]).strip()
+        if len(st.secrets) == 1:
+            only_val = list(st.secrets.values())[0]
+            if isinstance(only_val, str) and only_val.strip():
+                return only_val.strip()
+    except Exception:
+        pass
+    for k in candidate_keys:
+        env_val = os.environ.get(k, "").strip()
+        if env_val:
+            return env_val
+    return ""
+
+# --- 1. NAME NORMALIZATION & ODDS UTILITIES ---
+
+def normalize_player_name(name: str) -> str:
+    if not name:
+        return ""
+    cleaned = name.lower().replace(".", "").replace("'", "").replace("-", " ")
+    cleaned = re.sub(r"\b(jr|sr|ii|iii|iv|v)\b", "", cleaned)
+    return " ".join(cleaned.split())
+
+def match_player_profile(raw_name: str, player_profiles: dict, norm_index: dict) -> dict | None:
+    if raw_name in player_profiles:
+        return player_profiles[raw_name]
+    norm_target = normalize_player_name(raw_name)
+    if norm_target in norm_index:
+        return player_profiles[norm_index[norm_target]]
+    close = difflib.get_close_matches(norm_target, list(norm_index.keys()), n=1, cutoff=0.86)
+    if close:
+        return player_profiles[norm_index[close[0]]]
+    return None
+
+def american_to_implied(odds: int) -> float:
+    return abs(odds) / (abs(odds) + 100) if odds < 0 else 100 / (odds + 100)
+
+def american_to_decimal(odds: int) -> float:
+    return 1 + (100 / abs(odds)) if odds < 0 else 1 + (odds / 100)
+
+def power_devig(over_odds: int, under_odds: int) -> tuple[float, float]:
+    p_over = american_to_implied(over_odds)
+    p_under = american_to_implied(under_odds)
+    if p_over + p_under <= 1.0:
+        total = p_over + p_under
+        return p_over / total, p_under / total
+    low, high = 0.0, 10.0
+    for _ in range(60):
+        mid = (low + high) / 2
+        if (p_over ** mid) + (p_under ** mid) > 1.0:
+            low = mid
+        else:
+            high = mid
+    k = (low + high) / 2
+    return p_over ** k, p_under ** k
+
+def estimate_kalshi_fee_pct(implied_prob: float) -> float:
+    p = max(0.01, min(0.99, implied_prob))
+    return round(0.07 * p * (1.0 - p) * 100, 2)
+
+# --- 2. NBA_API ANALYTICS (MPG, USG%, TS%, FTR, PACE, DRTG & GAME LOGS) ---
+
+def get_current_nba_season_str() -> str:
+    now = datetime.now()
+    start_year = now.year if now.month >= 10 else now.year - 1
+    return f"{start_year}-{str(start_year + 1)[-2:]}"
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_nba_analytics_data(season_str: str) -> tuple[dict, dict, dict, pd.DataFrame]:
+    """Fetches NBA player game logs, USG%, TS%, FTr, Team Pace, and Defensive Rating."""
+    if not NBA_API_AVAILABLE:
+        return {}, {}, {}, pd.DataFrame()
+
+    try:
+        # 1. Team Pace & Defensive Rating
+        team_stats = leaguedashteamstats.LeagueDashTeamStats(
+            season=season_str, measure_type_detailed_defense="Advanced", timeout=20
+        ).get_data_frames()[0]
+
+        league_pace = float(team_stats["PACE"].mean()) if not team_stats.empty else 99.5
+        league_drtg = float(team_stats["DEF_RATING"].mean()) if not team_stats.empty else 114.0
+
+        team_env = {}
+        team_rows = []
+        for _, r in team_stats.iterrows():
+            abbr = r.get("TEAM_ABBREVIATION", "")
+            pace = float(r.get("PACE", league_pace))
+            drtg = float(r.get("DEF_RATING", league_drtg))
+            ortg = float(r.get("OFF_RATING", 114.0))
+            team_env[abbr] = {
+                "pace": pace,
+                "drtg": drtg,
+                "pace_mult": pace / league_pace,
+                "drtg_mult": 0.5 + 0.5 * (drtg / league_drtg),
+            }
+            team_rows.append({
+                "Team": abbr, "Pace": round(pace, 1),
+                "Off_Rtg": round(ortg, 1), "Def_Rtg": round(drtg, 1)
+            })
+        team_df = pd.DataFrame(team_rows).sort_values("Pace", ascending=False) if team_rows else pd.DataFrame()
+
+        # 2. Player Advanced Metrics (USG%, TS%, FTr)
+        adv_players = leaguedashplayerstats.LeagueDashPlayerStats(
+            season=season_str, measure_type_detailed_defense="Advanced", per_mode_detailed="PerGame", timeout=20
+        ).get_data_frames()[0]
+        base_players = leaguedashplayerstats.LeagueDashPlayerStats(
+            season=season_str, measure_type_detailed_defense="Base", per_mode_detailed="PerGame", timeout=20
+        ).get_data_frames()[0]
+
+        adv_map = {}
+        for _, r in adv_players.iterrows():
+            pid = r.get("PLAYER_ID")
+            adv_map[pid] = {
+                "usg_pct": round(float(r.get("USG_PCT", 0.0)) * 100, 1),
+                "ts_pct": round(float(r.get("TS_PCT", 0.0)) * 100, 1),
+            }
+
+        ftr_map = {}
+        for _, r in base_players.iterrows():
+            pid = r.get("PLAYER_ID")
+            fga = float(r.get("FGA", 0.0))
+            fta = float(r.get("FTA", 0.0))
+            ftr_map[pid] = round((fta / fga) * 100, 1) if fga > 0 else 0.0
+
+        # 3. Player Game Logs for Recency Weighting, Recent MPG & Similar Defense Hit Rates
+        gamelog_df = leaguegamelog.LeagueGameLog(
+            season=season_str, player_or_team_abbreviation="P", season_type_all_star="Regular Season", timeout=25
+        ).get_data_frames()[0]
+
+        if gamelog_df.empty:
+            return {}, {}, team_env, team_df
+
+        gamelog_df["GAME_DATE_DT"] = pd.to_datetime(gamelog_df["GAME_DATE"])
+        gamelog_df = gamelog_df.sort_values(["PLAYER_NAME", "GAME_DATE_DT"])
+
+        player_profiles = {}
+        norm_index = {}
+
+        for p_name, p_df in gamelog_df.groupby("PLAYER_NAME"):
+            active_df = p_df[p_df["MIN"].fillna(0) >= 8.0]
+            if len(active_df) < 3:
+                continue
+
+            pid = active_df["PLAYER_ID"].iloc[-1]
+            latest_team = active_df["TEAM_ABBREVIATION"].iloc[-1]
+            n = len(active_df)
+
+            # Heavy recency weighting for NBA rotation & role shifts
+            weights = np.array([0.85 ** (n - 1 - i) for i in range(n)])
+            weights /= weights.sum()
+
+            recent_5 = active_df.tail(5)
+            recent_mpg = float(recent_5["MIN"].fillna(0).mean())
+
+            game_logs = []
+            for _, g in active_df.iterrows():
+                matchup_str = str(g.get("MATCHUP", ""))
+                opp_abbr = matchup_str.split(" ")[-1] if matchup_str else ""
+                pts = float(g.get("PTS", 0))
+                reb = float(g.get("REB", 0))
+                ast = float(g.get("AST", 0))
+                fg3m = float(g.get("FG3M", 0))
+                game_logs.append({
+                    "opp": opp_abbr,
+                    "PTS": pts,
+                    "REB": reb,
+                    "AST": ast,
+                    "PRA": pts + reb + ast,
+                    "FG3M": fg3m,
+                    "MIN": float(g.get("MIN", 0)),
+                })
+
+            logs_df = pd.DataFrame(game_logs)
+            adv_info = adv_map.get(pid, {"usg_pct": 0.0, "ts_pct": 0.0})
+
+            summary = {
+                "team": latest_team,
+                "games": n,
+                "recent_mpg": round(recent_mpg, 1),
+                "usg_pct": adv_info["usg_pct"],
+                "ts_pct": adv_info["ts_pct"],
+                "ftr_pct": ftr_map.get(pid, 0.0),
+                "game_logs": game_logs,
+            }
+
+            for stat_col in ["PTS", "REB", "AST", "PRA", "FG3M"]:
+                vals = logs_df[stat_col].values
+                w_mean = float(np.sum(weights * vals))
+                w_var = float(np.sum(weights * ((vals - w_mean) ** 2)))
+                w_std = max(np.sqrt(w_var), w_mean * 0.22, 0.65 if stat_col == "FG3M" else 1.8)
+                summary[stat_col] = (w_mean, w_std)
+
+            player_profiles[p_name] = summary
+            nk = normalize_player_name(p_name)
+            if nk:
+                norm_index[nk] = p_name
+
+        return player_profiles, norm_index, team_env, team_df
+
+    except Exception:
+        return {}, {}, {}, pd.DataFrame()
+
+def passes_nba_minutes_floor(profile: dict | None, min_mpg: float, strict_floor: bool) -> bool:
+    if not strict_floor or not profile:
+        return True
+    return profile.get("recent_mpg", 0.0) >= min_mpg
+
+def get_drtg_tier_label(drtg_mult: float) -> str:
+    if drtg_mult >= 1.02:
+        return "Soft Def"
+    if drtg_mult <= 0.98:
+        return "Tough Def"
+    return "Avg Def"
+
+def get_similar_def_hit_rate(
+    profile: dict | None,
+    market_key: str,
+    line_point: float,
+    side: str,
+    opp_abbr: str,
+    team_env: dict
+) -> str:
+    if not profile or market_key not in MARKET_TO_STAT or not opp_abbr:
+        return "N/A"
+    stat_col, _ = MARKET_TO_STAT[market_key]
+    game_logs = profile.get("game_logs", [])
+    if not game_logs:
+        return "N/A"
+
+    target_tier = get_drtg_tier_label(team_env.get(opp_abbr, {}).get("drtg_mult", 1.0))
+    hits, total = 0, 0
+    for g in game_logs:
+        g_val = g.get(stat_col)
+        if g_val is None:
+            continue
+        g_tier = get_drtg_tier_label(team_env.get(g.get("opp", ""), {}).get("drtg_mult", 1.0))
+        if g_tier == target_tier:
+            total += 1
+            if (side == "Over" and g_val > line_point) or (side == "Under" and g_val < line_point):
+                hits += 1
+
+    if total == 0:
+        return f"0/0 ({target_tier})"
+    pct = int(round((hits / total) * 100))
+    return f"{hits}/{total} ({pct}%) vs {target_tier}"
+
+def resolve_nba_teams(profile: dict | None, home_abbr: str, away_abbr: str) -> tuple[str, str]:
+    if not profile:
+        return "", ""
+    t = profile.get("team", "")
+    if t == home_abbr:
+        return home_abbr, away_abbr
+    if t == away_abbr:
+        return away_abbr, home_abbr
+    return t, ""
+
+def compute_nba_environment_multiplier(
+    team_abbr: str,
+    opp_abbr: str,
+    team_spread: float | None,
+    team_env: dict,
+    use_env_scaling: bool = True
+) -> tuple[float, str]:
+    """Combines Team Pace, Opponent DRtg, and Blowout Spread Risk (>= 11.5 pts)."""
+    if not use_env_scaling:
+        return 1.0, ""
+
+    t_info = team_env.get(team_abbr, {})
+    o_info = team_env.get(opp_abbr, {})
+
+    pace_t = t_info.get("pace_mult", 1.0)
+    pace_o = o_info.get("pace_mult", 1.0)
+    combined_pace_mult = (pace_t + pace_o) / 2.0
+    drtg_mult = o_info.get("drtg_mult", 1.0)
+
+    mult = combined_pace_mult * drtg_mult
+    note = ""
+
+    # Blowout bench risk penalty when spread is 11.5+ points in either direction
+    if team_spread is not None and abs(team_spread) >= 11.5:
+        mult *= 0.94
+        note = "⚠️ Blowout Risk"
+
+    mult = max(0.86, min(1.15, mult))
+    return round(mult, 4), note
+
+def get_nba_model_probability(
+    profile: dict | None,
+    market_key: str,
+    line_point: float,
+    side: str,
+    env_mult: float
+) -> tuple[float | None, float | None]:
+    if not profile or market_key not in MARKET_TO_STAT:
+        return None, None
+    stat_col, dist_type = MARKET_TO_STAT[market_key]
+    if stat_col not in profile:
+        return None, None
+
+    base_mean, base_std = profile[stat_col]
+    if stat_col == "PTS" and base_mean < 6.0:
+        return None, None
+    if stat_col in ("REB", "AST") and base_mean < 2.0:
+        return None, None
+    if stat_col == "FG3M" and base_mean < 0.6:
+        return None, None
+
+    adj_mean = max(0.05, base_mean * env_mult)
+    if dist_type == "poisson":
+        prob_over = float(poisson.sf(int(np.floor(line_point)), mu=adj_mean))
+        proj_disp = round(adj_mean, 2)
+    else:
+        adj_std = base_std * np.sqrt(env_mult)
+        prob_over = float(1.0 - norm.cdf(line_point, loc=adj_mean, scale=adj_std))
+        proj_disp = round(adj_mean, 1)
+
+    prob_over = max(0.02, min(0.98, prob_over))
+    return (prob_over if side == "Over" else (1.0 - prob_over)), proj_disp
+
+# --- 3. BLENDED +EV, CONFIDENCE BADGE & KELLY EVALUATOR ---
+
+def compute_blended_probability(
+    model_prob: float | None,
+    sharp_side_odds: int | None,
+    sharp_opp_odds: int | None,
+    model_weight: float = 0.50,
+    require_pinnacle: bool = True,
+    divergence_threshold: float = 0.10
+) -> dict | None:
+    sharp_prob = None
+    if sharp_side_odds is not None and sharp_opp_odds is not None:
+        sharp_prob, _ = power_devig(sharp_side_odds, sharp_opp_odds)
+    if require_pinnacle and sharp_prob is None:
+        return None
+
+    if model_prob is not None and sharp_prob is not None:
+        w = max(0.0, min(1.0, model_weight))
+        true_prob = (w * model_prob) + ((1.0 - w) * sharp_prob)
+        source = f"Blended ({int(w*100)}/{int((1-w)*100)})"
+    elif model_prob is not None:
+        true_prob = model_prob
+        source = "Model Only"
+    elif sharp_prob is not None:
+        true_prob = sharp_prob
+        source = "Sharp Devig"
+    else:
+        return None
+
+    alert = ""
+    if model_prob is not None and sharp_prob is not None:
+        diff = abs(model_prob - sharp_prob)
+        if diff >= divergence_threshold:
+            alert = f"⚠️ {round(diff*100, 1)}% gap"
+
+    return {
+        "true_prob_raw": true_prob,
+        "true_prob": round(true_prob * 100, 2),
+        "sharp_prob": round(sharp_prob * 100, 2) if sharp_prob else None,
+        "model_prob": round(model_prob * 100, 2) if model_prob else None,
+        "source": source,
+        "alert": alert
+    }
+
+def evaluate_sportsbook_bet(
+    prob_info: dict,
+    target_odds: int,
+    bankroll: float,
+    book_key: str = "",
+    kelly_fraction: float = 0.25,
+    max_edge_cap: float = 0.15,
+    min_ev_pct: float = 0.04
+) -> dict | None:
+    true_prob = prob_info["true_prob_raw"]
+    target_implied = american_to_implied(target_odds)
+    b = american_to_decimal(target_odds) - 1
+
+    raw_ev = (true_prob * b) - (1 - true_prob)
+    fee_pct = estimate_kalshi_fee_pct(target_implied) if book_key == "kalshi" else 0.0
+    net_ev = raw_ev - (fee_pct / 100.0)
+
+    if net_ev < min_ev_pct:
+        return None
+
+    is_outlier = net_ev > max_edge_cap
+    alert_text = f"⚠️ Outlier ({round(net_ev*100, 1)}%) — Check Injury" if is_outlier else prob_info["alert"]
+    capped_prob = min(true_prob, target_implied + max_edge_cap)
+    stake = bankroll * max(0.0, ((capped_prob * b) - (1 - capped_prob)) / b) * kelly_fraction
+
+    return {
+        "source": prob_info["source"],
+        "alert": alert_text,
+        "is_outlier": is_outlier,
+        "true_prob": prob_info["true_prob"],
+        "book_implied": round(target_implied * 100, 2),
+        "ev_pct": round(net_ev * 100, 2),
+        "stake": round(stake, 2)
+    }
+
+def get_confidence_badge(
+    true_prob: float,
+    ev_or_pp_edge: float,
+    sim_def_hit: str,
+    alert: str,
+    is_outlier: bool,
+    is_prizepicks: bool = False
+) -> str:
+    if is_outlier or "⚠️" in alert:
+        return "⚠️ Low"
+    hit_pct = None
+    m = re.search(r"\((\d+)%\)", sim_def_hit)
+    if m and not sim_def_hit.startswith("0/0"):
+        hit_pct = int(m.group(1))
+    if hit_pct is not None and hit_pct < 40:
+        return "⚠️ Low"
+    strong_edge = (true_prob >= 56.5 and ev_or_pp_edge >= 2.0) if is_prizepicks else (ev_or_pp_edge >= 5.0)
+    if strong_edge and (hit_pct is None or hit_pct >= 50):
+        return "🔥 High"
+    return "✅ Medium"
+# --- 4. CREDIT-OPTIMIZED NBA ODDS API SCANNER ---
+
+def fetch_nba_events_free(api_key: str, hours_ahead: int) -> tuple[list[dict], str]:
+    now_utc = datetime.now(timezone.utc)
+    cutoff_utc = now_utc + timedelta(hours=hours_ahead)
+    resp = requests.get(
+        f"{ODDS_API_BASE}/v4/sports/basketball_nba/events",
+        params={
+            "apiKey": api_key,
+            "commenceTimeFrom": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "commenceTimeTo": cutoff_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        },
+        timeout=15
+    )
+    if resp.status_code != 200:
+        raise RuntimeError(f"Odds API returned status {resp.status_code}: {resp.text[:200]}")
+    return resp.json(), str(resp.headers.get("x-requests-remaining", "N/A"))
+
+def fetch_nba_game_spreads(api_key: str, time_from: str, time_to: str, event_ids_filter: set[str] | None = None) -> tuple[dict, str]:
+    params = {
+        "apiKey": api_key,
+        "regions": "us,eu",
+        "markets": "spreads,totals",
+        "oddsFormat": "american",
+        "commenceTimeFrom": time_from,
+        "commenceTimeTo": time_to,
+    }
+    if event_ids_filter:
+        params["eventIds"] = ",".join(event_ids_filter)
+
+    resp = requests.get(f"{ODDS_API_BASE}/v4/sports/basketball_nba/odds", params=params, timeout=15)
+    credits = str(resp.headers.get("x-requests-remaining", "N/A"))
+    if resp.status_code != 200:
+        return {}, credits
+
+    lines_map = {}
+    for ev in resp.json():
+        ev_id = ev["id"]
+        h_team, a_team = ev["home_team"], ev["away_team"]
+        books = ev.get("bookmakers", [])
+        if not books:
+            continue
+        chosen = next((b for b in books if b["key"] == "pinnacle"), books[0])
+        tot_pt, h_spr, a_spr = None, None, None
+        for m in chosen.get("markets", []):
+            if m["key"] == "totals":
+                ov = next((o for o in m.get("outcomes", []) if o.get("name") == "Over"), None)
+                if ov and ov.get("point") is not None:
+                    tot_pt = float(ov["point"])
+            elif m["key"] == "spreads":
+                for o in m.get("outcomes", []):
+                    if o.get("name") == h_team and o.get("point") is not None:
+                        h_spr = float(o["point"])
+                    elif o.get("name") == a_team and o.get("point") is not None:
+                        a_spr = float(o["point"])
+        lines_map[ev_id] = {"total": tot_pt, "home_spread": h_spr, "away_spread": a_spr}
+    return lines_map, credits
+
+def run_nba_prop_scanner(
+    api_key: str,
+    bankroll: float,
+    hours_ahead: int,
+    model_weight: float,
+    markets: list[str],
+    allowed_books: list[str],
+    require_pinnacle: bool,
+    use_env_scaling: bool,
+    strict_mpg_floor: bool,
+    min_mpg_val: float,
+    min_pp_prob: float,
+    max_edge_cap: float,
+    min_ev_pct: float,
+    player_profiles: dict,
+    norm_index: dict,
+    team_env: dict,
+    selected_event_ids: list[str] | None = None
+) -> tuple[list[dict], list[dict], list[dict], str, int, int]:
+    now_utc = datetime.now(timezone.utc)
+    cutoff_utc = now_utc + timedelta(hours=hours_ahead)
+    prop_cutoff_utc = now_utc + timedelta(hours=MAX_PROP_LEAD_HOURS)
+    t_from = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    t_to = cutoff_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    events, credits_left = fetch_nba_events_free(api_key, hours_ahead)
+    if selected_event_ids:
+        events = [e for e in events if e["id"] in selected_event_ids]
+
+    ev_set = {e["id"] for e in events} if events else None
+    lines_map, credits_left = (
+        fetch_nba_game_spreads(api_key, t_from, t_to, ev_set)
+        if (use_env_scaling and events)
+        else ({}, credits_left)
+    )
+
+    opportunities, prizepicks_pool, slate_games = [], [], []
+    skipped_far, filtered_bench = 0, 0
+    markets_str = ",".join(markets)
+    regions_param = "us,eu,us_ex" if "kalshi" in allowed_books else "us,eu"
+
+    for ev in events:
+        ev_id = ev["id"]
+        h_team, a_team = ev["home_team"], ev["away_team"]
+        h_abbr = NBA_TEAM_TO_ABBR.get(h_team, "")
+        a_abbr = NBA_TEAM_TO_ABBR.get(a_team, "")
+        matchup = f"{a_team} @ {h_team}"
+        kickoff = ev.get("commence_time", "")
+        gl = lines_map.get(ev_id, {})
+
+        slate_games.append({
+            "event_id": ev_id,
+            "matchup": matchup,
+            "vegas_total": gl.get("total"),
+            "home_spread": gl.get("home_spread"),
+            "home_pace": round(team_env.get(h_abbr, {}).get("pace", 0), 1),
+            "away_pace": round(team_env.get(a_abbr, {}).get("pace", 0), 1),
+            "commence_time": kickoff,
+        })
+
+        if kickoff:
+            try:
+                if datetime.fromisoformat(kickoff.replace("Z", "+00:00")) > prop_cutoff_utc:
+                    skipped_far += 1
+                    continue
+            except Exception:
+                pass
+
+        try:
+            if int(credits_left) <= 10:
+                break
+        except Exception:
+            pass
+
+        resp = requests.get(
+            f"{ODDS_API_BASE}/v4/sports/basketball_nba/events/{ev_id}/odds",
+            params={"apiKey": api_key, "regions": regions_param, "markets": markets_str, "oddsFormat": "american"},
+            timeout=15
+        )
+        if resp.status_code != 200:
+            continue
+
+        credits_left = str(resp.headers.get("x-requests-remaining", credits_left))
+        grouped = defaultdict(lambda: defaultdict(dict))
+        for bk in resp.json().get("bookmakers", []):
+            b_key = bk["key"]
+            for mkt in bk.get("markets", []):
+                mk = mkt["key"]
+                for out in mkt.get("outcomes", []):
+                    pl, sd, pt, pr = out.get("description"), out.get("name"), out.get("point"), out.get("price")
+                    if pl and sd and pt is not None:
+                        grouped[(mk, pl, pt)][b_key][sd] = pr
+
+        for (mk, pl, pt), books in grouped.items():
+            sharp_px = books.get("pinnacle", {})
+            prof = match_player_profile(pl, player_profiles, norm_index)
+
+            if not passes_nba_minutes_floor(prof, min_mpg_val, strict_mpg_floor):
+                filtered_bench += 1
+                continue
+
+            t_abbr, o_abbr = resolve_nba_teams(prof, h_abbr, a_abbr)
+            t_spr = gl.get("home_spread") if t_abbr == h_abbr else (gl.get("away_spread") if t_abbr == a_abbr else None)
+            env_mult, blowout_note = compute_nba_environment_multiplier(t_abbr, o_abbr, t_spr, team_env, use_env_scaling)
+
+            mpg_disp = prof.get("recent_mpg", "N/A") if prof else "N/A"
+            usg_disp = f"{prof.get('usg_pct', 0)}%" if prof else "N/A"
+            ts_disp = f"{prof.get('ts_pct', 0)}%" if prof else "N/A"
+
+            for sd in ("Over", "Under"):
+                opp_sd = "Under" if sd == "Over" else "Over"
+                m_prob, proj_val = get_nba_model_probability(prof, mk, pt, sd, env_mult)
+                sim_hit = get_similar_def_hit_rate(prof, mk, pt, sd, o_abbr, team_env)
+
+                p_info = compute_blended_probability(
+                    model_prob=m_prob,
+                    sharp_side_odds=sharp_px.get(sd),
+                    sharp_opp_odds=sharp_px.get(opp_sd),
+                    model_weight=model_weight,
+                    require_pinnacle=require_pinnacle,
+                    divergence_threshold=0.10,
+                )
+                if not p_info:
+                    continue
+
+                base_alert = " | ".join(filter(None, [p_info["alert"], blowout_note]))
+                pp_edge = round((p_info["true_prob_raw"] - PRIZEPICKS_BREAKEVEN) * 100, 2)
+                is_pp_out = pp_edge > (max_edge_cap * 100)
+                pp_alert = "⚠️ Outlier — Check Injury/Line" if is_pp_out else base_alert
+
+                if p_info["true_prob_raw"] >= min_pp_prob:
+                    pp_conf = get_confidence_badge(p_info["true_prob"], pp_edge, sim_hit, pp_alert, is_pp_out, is_prizepicks=True)
+                    prizepicks_pool.append({
+                        "event_id": ev_id, "player": pl, "pick": f"{sd} {pt}", "confidence": pp_conf,
+                        "market": MARKET_LABELS.get(mk, mk), "true_prob": p_info["true_prob"],
+                        "pp_edge_pct": pp_edge, "proj_mean": proj_val, "mpg": mpg_disp,
+                        "usg": usg_disp, "ts": ts_disp, "sim_def_hit": sim_hit,
+                        "matchup": matchup, "is_outlier": is_pp_out, "alert": pp_alert
+                    })
+
+                best_bk, best_pr = None, -99999
+                for bk_k, sds in books.items():
+                    if bk_k != "pinnacle" and bk_k in allowed_books and sd in sds and sds[sd] > best_pr:
+                        best_pr, best_bk = sds[sd], bk_k
+                if not best_bk:
+                    continue
+
+                ev_res = evaluate_sportsbook_bet(p_info, best_pr, bankroll, best_bk, 0.25, max_edge_cap, min_ev_pct)
+                if ev_res:
+                    merged_alert = ev_res["alert"] or blowout_note
+                    bk_conf = get_confidence_badge(ev_res["true_prob"], ev_res["ev_pct"], sim_hit, merged_alert, ev_res["is_outlier"], is_prizepicks=False)
+                    opportunities.append({
+                        "event_id": ev_id, "commence_time": kickoff, "matchup": matchup,
+                        "player": pl, "market": mk, "market_label": MARKET_LABELS.get(mk, mk),
+                        "side": sd, "point": pt, "pick": f"{sd} {pt}", "confidence": bk_conf,
+                        "proj_mean": proj_val, "mpg": mpg_disp, "usg": usg_disp, "ts": ts_disp,
+                        "sim_def_hit": sim_hit, "best_book": best_bk, "odds": best_pr,
+                        **ev_res, "alert": merged_alert
+                    })
+
+    conf_rank = {"🔥 High": 0, "✅ Medium": 1, "⚠️ Low": 2}
+    opportunities.sort(key=lambda x: (conf_rank.get(x["confidence"], 1), -x["ev_pct"]))
+    prizepicks_pool.sort(key=lambda x: (conf_rank.get(x["confidence"], 1), -x["true_prob"]))
+    return opportunities, prizepicks_pool, slate_games, credits_left, skipped_far, filtered_bench
+
+# --- 5. CSV LOGGING & CLV HELPERS ---
+
+LOG_COLS = [
+    "bet_id", "logged_at_utc", "event_id", "commence_time", "matchup",
+    "player", "market", "side", "point", "book", "bet_odds",
+    "true_prob", "ev_pct", "stake", "close_sharp_prob", "clv_pct",
+    "result", "net_profit"
+]
+
+def load_or_init_log() -> pd.DataFrame:
+    if os.path.exists(LOG_FILE):
+        df = pd.read_csv(LOG_FILE)
+        for c in LOG_COLS:
+            if c not in df.columns:
+                df[c] = ""
+        return df
+    return pd.DataFrame(columns=LOG_COLS)
+
+def log_play_to_csv(play: dict, custom_stake: float):
+    df = load_or_init_log()
+    row = {
+        "bet_id": str(uuid.uuid4())[:8],
+        "logged_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+        "event_id": play["event_id"], "commence_time": play["commence_time"],
+        "matchup": play["matchup"], "player": play["player"], "market": play["market"],
+        "side": play["side"], "point": play["point"], "book": play["best_book"],
+        "bet_odds": play["odds"], "true_prob": play["true_prob"], "ev_pct": play["ev_pct"],
+        "stake": custom_stake, "close_sharp_prob": "", "clv_pct": "",
+        "result": "PENDING", "net_profit": 0.0
+    }
+    pd.concat([df, pd.DataFrame([row])], ignore_index=True).to_csv(LOG_FILE, index=False)
+
+def update_closing_lines(api_key: str) -> int:
+    if not os.path.exists(LOG_FILE):
+        return 0
+    df = load_or_init_log()
+    pending = df[df["close_sharp_prob"].isna() | (df["close_sharp_prob"] == "")]
+    if pending.empty:
+        return 0
+    updated = 0
+    for ev_id, grp in pending.groupby("event_id"):
+        mkts = ",".join(grp["market"].unique())
+        r = requests.get(
+            f"{ODDS_API_BASE}/v4/sports/basketball_nba/events/{ev_id}/odds",
+            params={"apiKey": api_key, "regions": "eu", "markets": mkts, "oddsFormat": "american"},
+            timeout=15
+        )
+        if r.status_code != 200:
+            continue
+        pin = next((b for b in r.json().get("bookmakers", []) if b["key"] == "pinnacle"), None)
+        if not pin:
+            continue
+        lkp = {(m["key"], o.get("description"), o.get("point"), o.get("name")): o.get("price")
+               for m in pin.get("markets", []) for o in m.get("outcomes", [])}
+        for idx, row in grp.iterrows():
+            sd = row["side"]
+            opp = "Under" if sd == "Over" else "Over"
+            sp, op = lkp.get((row["market"], row["player"], row["point"], sd)), lkp.get((row["market"], row["player"], row["point"], opp))
+            if sp is not None and op is not None:
+                c_prob, _ = power_devig(int(sp), int(op))
+                c_pct = round(c_prob * 100, 2)
+                b_imp = round(american_to_implied(int(row["bet_odds"])) * 100, 2)
+                df.at[idx, "close_sharp_prob"], df.at[idx, "clv_pct"] = c_pct, round(c_pct - b_imp, 2)
+                updated += 1
+    df.to_csv(LOG_FILE, index=False)
+    return updated
+
+def recalculate_profits(df: pd.DataFrame) -> pd.DataFrame:
+    for idx, row in df.iterrows():
+        res = str(row.get("result", "PENDING")).strip().upper()
+        stk = float(row.get("stake", 0.0))
+        dec = american_to_decimal(int(row.get("bet_odds", -110)))
+        df.at[idx, "net_profit"] = round(stk * (dec - 1.0), 2) if res == "W" else (round(-stk, 2) if res == "L" else 0.0)
+    return df
+
+def build_diversified_5pick_slip(pool: list[dict], max_legs: int = 5) -> list[dict]:
+    slip, used_p, used_g = [], set(), set()
+    for leg in pool:
+        if leg.get("is_outlier") or leg.get("confidence") == "⚠️ Low":
+            continue
+        p, g = leg["player"], leg.get("event_id", leg["matchup"])
+        if p not in used_p and g not in used_g:
+            slip.append(leg)
+            used_p.add(p)
+            used_g.add(g)
+            if len(slip) >= max_legs:
+                break
+    return slip
+
+# --- 6. SIDEBAR & UI ---
+
+with st.sidebar:
+    st.header("⚙️ NBA Scanner & Bankroll")
+    api_key = st.text_input("The Odds API Key", value=load_api_key_from_secrets(), type="password")
+    bankroll = st.number_input("Bankroll ($)", min_value=5.0, value=10.0, step=5.0)
+    heat_check = st.toggle("🔥 Post-Win Heat Check ($5 Unit)", value=False)
+    unit_stake = 5.0 if heat_check else 2.0
+    st.caption(f"Active Slip Unit: **${unit_stake:.2f}**")
+
+    st.divider()
+    strict_mpg_floor = st.checkbox("Enable Minutes Floor (Filter Bench)", value=True)
+    min_mpg_val = st.slider("Min Recent MPG (Last 5 Games)", 18.0, 32.0, 24.0, 1.0)
+    min_pp_prob_pct = st.slider("PrizePicks Min True Prob (%)", 54.5, 60.0, 55.5, 0.5)
+    min_ev_pct_input = st.slider("Kalshi / Book Min Net +EV (%)", 1.0, 10.0, 4.0, 0.5)
+    max_edge_cap_pct = st.slider("Outlier Sanity Cap (%)", 10.0, 25.0, 15.0, 1.0)
+    model_weight = st.slider("Model vs. Pinnacle Weight", 0.0, 1.0, 0.50, 0.05)
+
+    st.divider()
+    selected_markets = st.multiselect(
+        "NBA Prop Markets", list(MARKET_LABELS.keys()),
+        default=["player_points", "player_rebounds", "player_assists", "player_points_rebounds_assists"],
+        format_func=lambda x: MARKET_LABELS[x]
+    )
+    selected_books = st.multiselect(
+        "Target Platforms",
+        ["kalshi", "draftkings", "fanduel", "betmgm", "caesars", "hardrockbet", "espnbet", "fanatics"],
+        default=["kalshi", "draftkings", "fanduel"]
+    )
+    hours_ahead = st.slider("Slate Window (Hours)", 6, 48, 24, 6)
+    use_env_scaling = st.checkbox("Use Pace, DRtg & Blowout Scaling", value=True)
+    require_pinnacle = st.checkbox("Require Pinnacle Sharp Line", value=True)
+
+season_str = get_current_nba_season_str()
+player_profiles, norm_index, team_env, team_df = load_nba_analytics_data(season_str)
+st.session_state.setdefault("nba_events", [])
+st.session_state.setdefault("nba_cache", {})
+
+c1, c2 = st.columns([1, 2])
+with c1:
+    if st.button("📋 1. Load NBA Slate (0 Credits)", use_container_width=True):
+        if not api_key:
+            st.error("Enter your Odds API key in the sidebar.")
+        else:
+            try:
+                evs, creds = fetch_nba_events_free(api_key, hours_ahead)
+                st.session_state["nba_events"] = evs
+                st.success(f"Loaded {len(evs)} NBA games (Credits left: {creds})")
+            except Exception as e:
+                st.error(f"Error: {e}")
+
+selected_event_ids = []
+with c2:
+    if st.session_state["nba_events"]:
+        ev_map = {f"{e['away_team']} @ {e['home_team']} ({e.get('commence_time', '')[:16]} UTC)": e["id"]
+                  for e in st.session_state["nba_events"]}
+        picked = st.multiselect("Select Specific NBA Games (recommended to save credits)", list(ev_map.keys()))
+        selected_event_ids = [ev_map[lbl] for lbl in picked]
+
+n_games = len(selected_event_ids) if selected_event_ids else len(st.session_state["nba_events"])
+if n_games > 0:
+    est = (1 if use_env_scaling else 0) + (n_games * len(selected_markets))
+    st.caption(f"💳 Estimated scan cost: **~{est} credits** (Tip: pick 2–4 games to conserve your 500 monthly credits).")
+
+with st.expander("⏱️ 60-Second Pre-Bet NBA Checklist", expanded=False):
+    st.markdown(f"""
+    1. **30-Min Starting Lineups (15s):** Confirm star teammates are active—if a 28%+ USG star is ruled OUT late, abort Unders on remaining starters.
+    2. **Blowout Check (10s):** Avoid star Overs when the spread is **11.5+ points** (4th-quarter bench risk).
+    3. **Back-to-Back Fatigue (10s):** Check if the team played last night before taking heavy minutes/points Overs.
+    4. **One Player, One Slip (15s):** Never repeat the same player across multiple **${unit_stake:.2f}** 5-Pick Flex slips.
+    5. **Sharp Line Direction (10s):** Confirm Pinnacle is **-125 or shorter** toward our pick (or higher than Kalshi price).
+    """)
+
+if st.button("🚀 2. Run NBA +EV Prop Scan", type="primary", use_container_width=True):
+    if not api_key or not selected_markets:
+        st.error("Ensure API key is set and at least one market is selected.")
+    else:
+        c_key = (tuple(sorted(selected_event_ids)), tuple(sorted(selected_markets)), tuple(sorted(selected_books)),
+                 hours_ahead, use_env_scaling, strict_mpg_floor, min_mpg_val, model_weight, min_pp_prob_pct, min_ev_pct_input)
+        hit = st.session_state["nba_cache"].get(c_key)
+        if hit and (time.time() - hit["ts"] < CACHE_TTL_SECONDS):
+            st.info("⚡ Loaded from 15-minute cache (0 API credits used).")
+            st.session_state["last_nba_scan"] = hit["data"]
+        else:
+            with st.spinner("Scanning NBA lines, MPG floors, USG%, TS%, Pace & DRtg tiers..."):
+                try:
+                    opps, pp_p, s_g, creds, skip_f, filt_b = run_nba_prop_scanner(
+                        api_key, bankroll, hours_ahead, model_weight, selected_markets, selected_books,
+                        require_pinnacle, use_env_scaling, strict_mpg_floor, min_mpg_val,
+                        min_pp_prob_pct / 100.0, max_edge_cap_pct / 100.0, min_ev_pct_input / 100.0,
+                        player_profiles, norm_index, team_env, selected_event_ids or None
+                    )
+                    res_pkg = {"opps": opps, "pp_pool": pp_p, "slate_games": s_g, "credits": creds, "filtered_bench": filt_b}
+                    st.session_state["nba_cache"][c_key] = {"ts": time.time(), "data": res_pkg}
+                    st.session_state["last_nba_scan"] = res_pkg
+                except Exception as e:
+                    st.error(f"Scan failed: {e}")
+
+scan_data = st.session_state.get("last_nba_scan")
+if scan_data:
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Kalshi / Book +EV", len(scan_data["opps"]))
+    m2.metric("PrizePicks Qualifiers", len(scan_data["pp_pool"]))
+    m3.metric("Low-MPG Bench Filtered", scan_data["filtered_bench"])
+    m4.metric("API Credits Left", scan_data["credits"])
+
+st.caption("**Confidence Legend:** 🔥 **High** (56.5%+ Prob / +5% Net EV, 50%+ Sim Def Hit, No Alerts) | ✅ **Medium** (Clears +EV Floor) | ⚠️ **Low** (Outlier, Blowout/Sharp Gap, or <40% Sim Def Hit)")
+
+tab_pp, tab_kalshi, tab_env, tab_clv = st.tabs([
+    "🎯 PrizePicks 5-Pick Flex", "📈 Kalshi & Sportsbook +EV", "⚡ Pace, DRtg & Spreads", "📒 NBA CLV & Profit"
+])
+
+with tab_pp:
+    st.subheader(f"NBA PrizePicks 5-Pick Flex (${unit_stake:.2f} Unit | 54.3% Break-Even)")
+    if not scan_data or not scan_data["pp_pool"]:
+        st.info("Run an NBA scan to populate PrizePicks qualifiers.")
+    else:
+        slip = build_diversified_5pick_slip(scan_data["pp_pool"], 5)
+        if slip:
+            st.markdown("#### Auto-Built Diversified Slip (One Player, One Game)")
+            st.dataframe(pd.DataFrame(slip)[["confidence", "player", "pick", "market", "true_prob", "pp_edge_pct", "proj_mean", "mpg", "usg", "ts", "sim_def_hit", "matchup", "alert"]], use_container_width=True, hide_index=True)
+        st.markdown("#### All Qualifying NBA Legs")
+        st.dataframe(pd.DataFrame(scan_data["pp_pool"])[["confidence", "player", "pick", "market", "true_prob", "pp_edge_pct", "proj_mean", "mpg", "usg", "ts", "sim_def_hit", "matchup", "alert"]], use_container_width=True, hide_index=True)
+
+with tab_kalshi:
+    st.subheader("Kalshi NBA Contracts & Sportsbook +EV")
+    if not scan_data or not scan_data["opps"]:
+        st.info("Run an NBA scan to view Kalshi and sportsbook +EV edges.")
+    else:
+        opps = scan_data["opps"]
+        k_plays = [o for o in opps if o["best_book"] == "kalshi" and not o.get("is_outlier") and o.get("confidence") != "⚠️ Low"]
+        if k_plays:
+            tk = k_plays[0]
+            st.success(f"💎 **Kalshi Top NBA Conviction Play ({tk['confidence']}):** **{tk['player']} {tk['pick']}** ({tk['market_label']}) — True Prob: **{tk['true_prob']}%** vs Kalshi: **{tk['book_implied']}%** | Net +EV: **+{tk['ev_pct']}%** | MPG: **{tk['mpg']}** | USG: **{tk['usg']}** | vs Sim Def: **{tk['sim_def_hit']}**")
+        st.dataframe(pd.DataFrame(opps)[["confidence", "player", "pick", "market_label", "best_book", "odds", "true_prob", "book_implied", "ev_pct", "proj_mean", "mpg", "usg", "ts", "sim_def_hit", "matchup", "alert"]], use_container_width=True, hide_index=True)
+        labels = [f"{i+1}. [{o['confidence']}] {o['player']} {o['pick']} ({o['best_book']} @ {o['odds']}) | +{o['ev_pct']}% EV" for i, o in enumerate(opps)]
+        idx = st.selectbox("Log NBA Play to CLV Tracker", range(len(labels)), format_func=lambda i: labels[i])
+        if st.button("💾 Log Selected NBA Play"):
+            log_play_to_csv(opps[idx], custom_stake=unit_stake)
+            st.success(f"Logged {opps[idx]['player']} {opps[idx]['pick']} (${unit_stake:.2f})!")
+
+with tab_env:
+    if scan_data and scan_data["slate_games"]:
+        st.markdown("#### Tonight's NBA Slate Pace & Blowout Spreads")
+        st.dataframe(pd.DataFrame(scan_data["slate_games"]), use_container_width=True, hide_index=True)
+    if not team_df.empty:
+        st.markdown("#### League Pace & Defensive Ratings")
+        st.dataframe(team_df, use_container_width=True, hide_index=True)
+
+with tab_clv:
+    if st.button("🔄 Fetch Pinnacle NBA Closing Lines"):
+        if api_key:
+            st.success(f"Updated {update_closing_lines(api_key)} closing lines.")
+    log_df = load_or_init_log()
+    if log_df.empty:
+        st.info("No NBA bets logged yet.")
+    else:
+        edited = st.data_editor(log_df, use_container_width=True, hide_index=True, column_config={"result": st.column_config.SelectboxColumn("Result", options=["PENDING", "W", "L", "PUSH"])})
+        if st.button("💾 Save NBA Grades & Recalculate Profit"):
+            recalculate_profits(edited).to_csv(LOG_FILE, index=False)
+            st.success("Saved graded NBA results and recalculated net profit!")
+            st.rerun()
+        graded = log_df[log_df["result"].isin(["W", "L", "PUSH"])]
+        clv_v = pd.to_numeric(log_df["clv_pct"], errors="coerce").dropna()
+        k1, k2, k3 = st.columns(3)
+        k1.metric("Total NBA Bets", len(log_df))
+        k2.metric("Avg NBA CLV (%)", f"{clv_v.mean():.2f}%" if not clv_v.empty else "N/A")
+        k3.metric("NBA Net Profit ($)", f"${pd.to_numeric(graded['net_profit'], errors='coerce').sum():.2f}")
