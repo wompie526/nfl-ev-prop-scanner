@@ -565,3 +565,409 @@ def fetch_game_lines(api_key: str, time_from: str, time_to: str, event_ids_filte
         }
 
     return game_lines, str(credits)
+def run_prop_scanner(
+    api_key: str,
+    bankroll: float,
+    hours_ahead: int,
+    model_weight: float,
+    markets: list[str],
+    allowed_books: list[str],
+    require_pinnacle: bool,
+    use_script_scaling: bool,
+    strict_usage_floors: bool,
+    min_pp_prob: float,
+    max_edge_cap: float,
+    min_ev_pct: float,
+    divergence_threshold: float,
+    player_profiles: dict,
+    norm_index: dict,
+    def_multipliers: dict,
+    selected_event_ids: list[str] | None = None
+) -> tuple[list[dict], list[dict], list[dict], str, int, int]:
+    now_utc = datetime.now(timezone.utc)
+    cutoff_utc = now_utc + timedelta(hours=hours_ahead)
+    prop_cutoff_utc = now_utc + timedelta(hours=MAX_PROP_LEAD_HOURS)
+    time_from = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    time_to = cutoff_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    events, credits_left = fetch_upcoming_events_free(api_key, hours_ahead)
+    if selected_event_ids:
+        events = [e for e in events if e["id"] in selected_event_ids]
+
+    event_id_set = {e["id"] for e in events} if events else None
+    game_lines_map, credits_left = (
+        fetch_game_lines(api_key, time_from, time_to, event_id_set)
+        if (use_script_scaling and events)
+        else ({}, credits_left)
+    )
+
+    opportunities, prizepicks_pool, slate_games = [], [], []
+    skipped_far, filtered_backups = 0, 0
+    markets_str = ",".join(markets)
+    regions_param = "us,eu,us_ex" if "kalshi" in allowed_books else "us,eu"
+
+    for ev in events:
+        ev_id = ev["id"]
+        h_team, a_team = ev["home_team"], ev["away_team"]
+        h_abbr = TEAM_NAME_TO_ABBR.get(h_team, "")
+        a_abbr = TEAM_NAME_TO_ABBR.get(a_team, "")
+        matchup = f"{a_team} @ {h_team}"
+        kickoff = ev.get("commence_time", "")
+        gl = game_lines_map.get(ev_id, {})
+
+        slate_games.append({
+            "event_id": ev_id, "matchup": matchup,
+            "total": gl.get("total"), "home_spread": gl.get("home_spread"),
+            "home_implied": gl.get("home_implied"), "away_implied": gl.get("away_implied"),
+            "commence_time": kickoff
+        })
+
+        if kickoff:
+            try:
+                if datetime.fromisoformat(kickoff.replace("Z", "+00:00")) > prop_cutoff_utc:
+                    skipped_far += 1
+                    continue
+            except Exception:
+                pass
+
+        try:
+            if int(credits_left) <= 10:
+                break
+        except Exception:
+            pass
+
+        resp = requests.get(
+            f"{ODDS_API_BASE}/v4/sports/americanfootball_nfl/events/{ev_id}/odds",
+            params={"apiKey": api_key, "regions": regions_param, "markets": markets_str, "oddsFormat": "american"},
+            timeout=15
+        )
+        if resp.status_code != 200:
+            continue
+
+        credits_left = resp.headers.get("x-requests-remaining", credits_left)
+        grouped = defaultdict(lambda: defaultdict(dict))
+        for bk in resp.json().get("bookmakers", []):
+            b_key = bk["key"]
+            for mkt in bk.get("markets", []):
+                mk = mkt["key"]
+                for out in mkt.get("outcomes", []):
+                    pl, sd, pt, pr = out.get("description"), out.get("name"), out.get("point"), out.get("price")
+                    if pl and sd and pt is not None:
+                        grouped[(mk, pl, pt)][b_key][sd] = pr
+
+        for (mk, pl, pt), books in grouped.items():
+            sharp_px = books.get("pinnacle", {})
+            prof = match_player_profile(pl, player_profiles, norm_index)
+            ok_usage, _ = passes_usage_floor(prof, mk, strict_usage_floors)
+            if not ok_usage:
+                filtered_backups += 1
+                continue
+
+            t_abbr, o_abbr = resolve_teams(prof, h_abbr, a_abbr)
+            t_imp = gl.get("home_implied") if t_abbr == h_abbr else (gl.get("away_implied") if t_abbr == a_abbr else None)
+            t_spr = gl.get("home_spread") if t_abbr == h_abbr else (gl.get("away_spread") if t_abbr == a_abbr else None)
+            s_mult = compute_script_multiplier(mk, t_imp, t_spr, use_script_scaling)
+
+            for sd in ("Over", "Under"):
+                opp_sd = "Under" if sd == "Over" else "Over"
+                m_prob, proj_val, tot_mult = get_model_probability(prof, mk, pt, sd, o_abbr, def_multipliers, s_mult)
+                sim_hit = get_similar_def_hit_rate(prof, mk, pt, sd, o_abbr, def_multipliers)
+
+                p_info = compute_blended_probability(
+                    model_prob=m_prob, sharp_side_odds=sharp_px.get(sd), sharp_opp_odds=sharp_px.get(opp_sd),
+                    model_weight=model_weight, require_pinnacle=require_pinnacle, divergence_threshold=divergence_threshold
+                )
+                if not p_info:
+                    continue
+
+                pp_edge = round((p_info["true_prob_raw"] - PRIZEPICKS_BREAKEVEN) * 100, 2)
+                is_pp_out = pp_edge > (max_edge_cap * 100)
+                if p_info["true_prob_raw"] >= min_pp_prob:
+                    prizepicks_pool.append({
+                        "event_id": ev_id, "player": pl, "pick": f"{sd} {pt}",
+                        "market": MARKET_LABELS.get(mk, mk), "true_prob": p_info["true_prob"],
+                        "pp_edge_pct": pp_edge, "proj_mean": proj_val, "sim_def_hit": sim_hit,
+                        "matchup": matchup, "source": p_info["source"], "is_outlier": is_pp_out,
+                        "alert": "⚠️ Outlier — Check Injury/Line" if is_pp_out else p_info["alert"]
+                    })
+
+                best_bk, best_pr = None, -99999
+                for bk_k, sds in books.items():
+                    if bk_k != "pinnacle" and bk_k in allowed_books and sd in sds and sds[sd] > best_pr:
+                        best_pr, best_bk = sds[sd], bk_k
+                if not best_bk:
+                    continue
+
+                ev_res = evaluate_sportsbook_bet(p_info, best_pr, bankroll, best_bk, 0.25, max_edge_cap, min_ev_pct)
+                if ev_res:
+                    opportunities.append({
+                        "event_id": ev_id, "commence_time": kickoff, "matchup": matchup,
+                        "player": pl, "team": t_abbr or "N/A", "vs_def": o_abbr or "N/A",
+                        "market": mk, "market_label": MARKET_LABELS.get(mk, mk),
+                        "side": sd, "point": pt, "pick": f"{sd} {pt}",
+                        "proj_mean": proj_val, "sim_def_hit": sim_hit,
+                        "best_book": best_bk, "odds": best_pr, **ev_res
+                    })
+
+    opportunities.sort(key=lambda x: x["ev_pct"], reverse=True)
+    prizepicks_pool.sort(key=lambda x: x["true_prob"], reverse=True)
+    return opportunities, prizepicks_pool, slate_games, str(credits_left), skipped_far, filtered_backups
+
+# --- 5. CSV LOGGING & CLV HELPERS ---
+
+LOG_COLS = [
+    "bet_id", "logged_at_utc", "event_id", "commence_time", "matchup",
+    "player", "market", "side", "point", "book", "bet_odds",
+    "open_sharp_prob", "true_prob", "ev_pct", "stake",
+    "close_pin_side", "close_pin_opp", "close_sharp_prob", "clv_pct",
+    "result", "net_profit"
+]
+
+def load_or_init_log() -> pd.DataFrame:
+    if os.path.exists(LOG_FILE):
+        df = pd.read_csv(LOG_FILE)
+        for c in LOG_COLS:
+            if c not in df.columns:
+                df[c] = ""
+        return df
+    return pd.DataFrame(columns=LOG_COLS)
+
+def log_play_to_csv(play: dict, custom_stake: float | None = None):
+    df = load_or_init_log()
+    row = {
+        "bet_id": str(uuid.uuid4())[:8],
+        "logged_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+        "event_id": play["event_id"], "commence_time": play["commence_time"],
+        "matchup": play["matchup"], "player": play["player"], "market": play["market"],
+        "side": play["side"], "point": play["point"], "book": play["best_book"],
+        "bet_odds": play["odds"], "open_sharp_prob": play["sharp_prob"],
+        "true_prob": play["true_prob"], "ev_pct": play["ev_pct"],
+        "stake": custom_stake if custom_stake is not None else play["stake"],
+        "close_pin_side": "", "close_pin_opp": "", "close_sharp_prob": "",
+        "clv_pct": "", "result": "PENDING", "net_profit": 0.0
+    }
+    pd.concat([df, pd.DataFrame([row])], ignore_index=True).to_csv(LOG_FILE, index=False)
+
+def update_closing_lines(api_key: str) -> int:
+    if not os.path.exists(LOG_FILE):
+        return 0
+    df = load_or_init_log()
+    pending = df[df["close_sharp_prob"].isna() | (df["close_sharp_prob"] == "")]
+    if pending.empty:
+        return 0
+    updated = 0
+    for ev_id, grp in pending.groupby("event_id"):
+        mkts = ",".join(grp["market"].unique())
+        r = requests.get(
+            f"{ODDS_API_BASE}/v4/sports/americanfootball_nfl/events/{ev_id}/odds",
+            params={"apiKey": api_key, "regions": "eu", "markets": mkts, "oddsFormat": "american"},
+            timeout=15
+        )
+        if r.status_code != 200:
+            continue
+        pin = next((b for b in r.json().get("bookmakers", []) if b["key"] == "pinnacle"), None)
+        if not pin:
+            continue
+        lkp = {(m["key"], o.get("description"), o.get("point"), o.get("name")): o.get("price")
+               for m in pin.get("markets", []) for o in m.get("outcomes", [])}
+        for idx, row in grp.iterrows():
+            sd = row["side"]
+            opp = "Under" if sd == "Over" else "Over"
+            sp, op = lkp.get((row["market"], row["player"], row["point"], sd)), lkp.get((row["market"], row["player"], row["point"], opp))
+            if sp is not None and op is not None:
+                c_prob, _ = power_devig(int(sp), int(op))
+                c_pct = round(c_prob * 100, 2)
+                b_imp = round(american_to_implied(int(row["bet_odds"])) * 100, 2)
+                df.at[idx, "close_pin_side"], df.at[idx, "close_pin_opp"] = int(sp), int(op)
+                df.at[idx, "close_sharp_prob"], df.at[idx, "clv_pct"] = c_pct, round(c_pct - b_imp, 2)
+                updated += 1
+    df.to_csv(LOG_FILE, index=False)
+    return updated
+
+def recalculate_profits(df: pd.DataFrame) -> pd.DataFrame:
+    for idx, row in df.iterrows():
+        res = str(row.get("result", "PENDING")).strip().upper()
+        stk = float(row.get("stake", 0.0))
+        dec = american_to_decimal(int(row.get("bet_odds", -110)))
+        df.at[idx, "net_profit"] = round(stk * (dec - 1.0), 2) if res == "W" else (round(-stk, 2) if res == "L" else 0.0)
+    return df
+
+def build_diversified_5pick_slip(pool: list[dict], max_legs: int = 5) -> list[dict]:
+    slip, used_p, used_g = [], set(), set()
+    for leg in pool:
+        if leg.get("is_outlier"):
+            continue
+        p, g = leg["player"], leg.get("event_id", leg["matchup"])
+        if p not in used_p and g not in used_g:
+            slip.append(leg)
+            used_p.add(p)
+            used_g.add(g)
+            if len(slip) >= max_legs:
+                break
+    return slip
+
+# --- 6. SIDEBAR & UI ---
+
+with st.sidebar:
+    st.header("⚙️ Scanner & Bankroll")
+    api_key = st.text_input("The Odds API Key", value=load_api_key_from_secrets(), type="password")
+    bankroll = st.number_input("Bankroll ($)", min_value=5.0, value=10.0, step=5.0)
+    heat_check = st.toggle("🔥 Post-Win Heat Check ($5 Unit)", value=False)
+    unit_stake = 5.0 if heat_check else 2.0
+    st.caption(f"Active Sunday Slip Unit: **${unit_stake:.2f}**")
+
+    st.divider()
+    strict_usage_floors = st.checkbox("Enable Strict Starter Usage Floors", value=True)
+    min_pp_prob_pct = st.slider("PrizePicks Min True Prob (%)", 54.5, 60.0, 55.5, 0.5)
+    min_ev_pct_input = st.slider("Kalshi / Book Min Net +EV (%)", 1.0, 10.0, 4.0, 0.5)
+    max_edge_cap_pct = st.slider("Outlier Sanity Cap (%)", 10.0, 25.0, 15.0, 1.0)
+    model_weight = st.slider("Model vs. Pinnacle Weight", 0.0, 1.0, 0.60, 0.05)
+
+    st.divider()
+    selected_markets = st.multiselect(
+        "Prop Markets", list(MARKET_LABELS.keys()),
+        default=["player_pass_yds", "player_rush_yds", "player_reception_yds", "player_receptions"],
+        format_func=lambda x: MARKET_LABELS[x]
+    )
+    selected_books = st.multiselect(
+        "Target Platforms",
+        ["kalshi", "draftkings", "fanduel", "betmgm", "caesars", "hardrockbet", "espnbet", "fanatics"],
+        default=["kalshi", "draftkings", "fanduel"]
+    )
+    hours_ahead = st.slider("Slate Window (Hours)", 12, 168, 72, 12)
+    use_script_scaling = st.checkbox("Use Vegas Game-Script Scaling", value=True)
+    require_pinnacle = st.checkbox("Require Pinnacle Sharp Line", value=True)
+
+player_profiles, norm_index, def_multipliers, team_eff, inj_df = load_nfl_analytics_data(datetime.now().year)
+st.session_state.setdefault("slate_events", [])
+st.session_state.setdefault("scan_cache", {})
+
+c1, c2 = st.columns([1, 2])
+with c1:
+    if st.button("📋 1. Load Upcoming Games (0 Credits)", use_container_width=True):
+        if not api_key:
+            st.error("Enter your Odds API key in the sidebar.")
+        else:
+            try:
+                evs, creds = fetch_upcoming_events_free(api_key, hours_ahead)
+                st.session_state["slate_events"] = evs
+                st.success(f"Loaded {len(evs)} games (Credits left: {creds})")
+            except Exception as e:
+                st.error(f"Error: {e}")
+
+selected_event_ids = []
+with c2:
+    if st.session_state["slate_events"]:
+        ev_map = {f"{e['away_team']} @ {e['home_team']} ({e.get('commence_time', '')[:16]} UTC)": e["id"]
+                  for e in st.session_state["slate_events"]}
+        picked = st.multiselect("Filter Games (empty = all games within 48h)", list(ev_map.keys()))
+        selected_event_ids = [ev_map[lbl] for lbl in picked]
+
+n_games = len(selected_event_ids) if selected_event_ids else len(st.session_state["slate_events"])
+if n_games > 0:
+    est = (1 if use_script_scaling else 0) + (n_games * len(selected_markets))
+    st.caption(f"💳 Estimated scan cost: **~{est} credits** (48h cutoff & 15-min cache active).")
+
+with st.expander("⏱️ 60-Second Pre-Bet Sunday Checklist", expanded=False):
+    st.markdown(f"""
+    1. **Official Inactives (10s):** Confirm player & key teammates/defenders on the 90-min pregame report (8:30 / 11:30 / 3:50 PT).
+    2. **Sharp Line Direction (15s):** Confirm Pinnacle is **-125 or shorter** toward our side (or higher than Kalshi price).
+    3. **Wind & Weather (10s):** Outdoor games under **15 mph wind** before betting passing/receiving Overs.
+    4. **One Player, One Slip (15s):** Never duplicate a player across multiple Sunday tickets.
+    5. **Stake Verified (10s):** Lock in **5-Pick Flex** at **${unit_stake:.2f}**.
+    """)
+
+if st.button("🚀 2. Run +EV Prop Scan", type="primary", use_container_width=True):
+    if not api_key or not selected_markets:
+        st.error("Ensure API key is set and at least one market is selected.")
+    else:
+        c_key = (tuple(sorted(selected_event_ids)), tuple(sorted(selected_markets)), tuple(sorted(selected_books)),
+                 hours_ahead, use_script_scaling, strict_usage_floors, model_weight, min_pp_prob_pct, min_ev_pct_input)
+        hit = st.session_state["scan_cache"].get(c_key)
+        if hit and (time.time() - hit["ts"] < CACHE_TTL_SECONDS):
+            st.info("⚡ Loaded from 15-minute cache (0 API credits used).")
+            st.session_state["last_scan"] = hit["data"]
+        else:
+            with st.spinner("Scanning lines, usage floors & similar defense hit rates..."):
+                try:
+                    opps, pp_p, s_g, creds, skip_f, filt_b = run_prop_scanner(
+                        api_key, bankroll, hours_ahead, model_weight, selected_markets, selected_books,
+                        require_pinnacle, use_script_scaling, strict_usage_floors, min_pp_prob_pct / 100.0,
+                        max_edge_cap_pct / 100.0, min_ev_pct_input / 100.0, 0.10,
+                        player_profiles, norm_index, def_multipliers, selected_event_ids or None
+                    )
+                    res_pkg = {"opps": opps, "pp_pool": pp_p, "slate_games": s_g, "credits": creds, "filtered_backups": filt_b}
+                    st.session_state["scan_cache"][c_key] = {"ts": time.time(), "data": res_pkg}
+                    st.session_state["last_scan"] = res_pkg
+                except Exception as e:
+                    st.error(f"Scan failed: {e}")
+
+scan_data = st.session_state.get("last_scan")
+if scan_data:
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Kalshi / Book +EV", len(scan_data["opps"]))
+    m2.metric("PrizePicks Qualifiers", len(scan_data["pp_pool"]))
+    m3.metric("Backups Filtered", scan_data["filtered_backups"])
+    m4.metric("API Credits Left", scan_data["credits"])
+
+tab_pp, tab_kalshi, tab_matchup, tab_clv = st.tabs([
+    "🎯 PrizePicks 5-Pick Flex", "📈 Kalshi & Sportsbook +EV", "🏟️ Matchups & Injuries", "📒 CLV & Profit"
+])
+
+with tab_pp:
+    st.subheader(f"PrizePicks 5-Pick Flex (${unit_stake:.2f} Unit | 54.3% Break-Even)")
+    if not scan_data or not scan_data["pp_pool"]:
+        st.info("Run a scan to view PrizePicks qualifiers.")
+    else:
+        slip = build_diversified_5pick_slip(scan_data["pp_pool"], 5)
+        if slip:
+            st.markdown("#### Auto-Built Diversified Slip (One Player, One Game)")
+            st.dataframe(pd.DataFrame(slip)[["player", "pick", "market", "true_prob", "pp_edge_pct", "proj_mean", "sim_def_hit", "matchup", "alert"]], use_container_width=True, hide_index=True)
+        st.markdown("#### All Qualifying Legs")
+        st.dataframe(pd.DataFrame(scan_data["pp_pool"])[["player", "pick", "market", "true_prob", "pp_edge_pct", "proj_mean", "sim_def_hit", "matchup", "source", "alert"]], use_container_width=True, hide_index=True)
+
+with tab_kalshi:
+    st.subheader("Kalshi Contracts & Sportsbook +EV")
+    if not scan_data or not scan_data["opps"]:
+        st.info("Run a scan to view Kalshi and sportsbook +EV edges.")
+    else:
+        opps = scan_data["opps"]
+        k_plays = [o for o in opps if o["best_book"] == "kalshi" and not o.get("is_outlier")]
+        if k_plays:
+            tk = k_plays[0]
+            st.success(f"💎 **Kalshi Top Conviction Play:** **{tk['player']} {tk['pick']}** ({tk['market_label']}) — True Prob: **{tk['true_prob']}%** vs Kalshi: **{tk['book_implied']}%** | Net +EV: **+{tk['ev_pct']}%** | vs Sim Def: **{tk['sim_def_hit']}**")
+        st.dataframe(pd.DataFrame(opps)[["player", "pick", "market_label", "best_book", "odds", "true_prob", "book_implied", "ev_pct", "proj_mean", "sim_def_hit", "matchup", "alert"]], use_container_width=True, hide_index=True)
+        labels = [f"{i+1}. {o['player']} {o['pick']} ({o['best_book']} @ {o['odds']}) | +{o['ev_pct']}% EV" for i, o in enumerate(opps)]
+        idx = st.selectbox("Log Play to CLV Tracker", range(len(labels)), format_func=lambda i: labels[i])
+        if st.button("💾 Log Selected Play"):
+            log_play_to_csv(opps[idx], custom_stake=unit_stake)
+            st.success(f"Logged {opps[idx]['player']} {opps[idx]['pick']} (${unit_stake:.2f})!")
+
+with tab_matchup:
+    if scan_data and scan_data["slate_games"]:
+        st.dataframe(pd.DataFrame(scan_data["slate_games"]), use_container_width=True, hide_index=True)
+    if not team_eff.empty:
+        st.dataframe(team_eff, use_container_width=True, hide_index=True)
+    if not inj_df.empty:
+        cols = [c for c in ["team", "full_name", "position", "report_status", "practice_status"] if c in inj_df.columns]
+        st.dataframe(inj_df[cols], use_container_width=True, hide_index=True)
+
+with tab_clv:
+    if st.button("🔄 Fetch Pinnacle Closing Lines"):
+        if api_key:
+            st.success(f"Updated {update_closing_lines(api_key)} closing lines.")
+    log_df = load_or_init_log()
+    if log_df.empty:
+        st.info("No bets logged yet.")
+    else:
+        edited = st.data_editor(log_df, use_container_width=True, hide_index=True, column_config={"result": st.column_config.SelectboxColumn("Result", options=["PENDING", "W", "L", "PUSH"])})
+        if st.button("💾 Save Grades & Recalculate Profit"):
+            recalculate_profits(edited).to_csv(LOG_FILE, index=False)
+            st.success("Saved graded results and recalculated net profit!")
+            st.rerun()
+        graded = log_df[log_df["result"].isin(["W", "L", "PUSH"])]
+        clv_v = pd.to_numeric(log_df["clv_pct"], errors="coerce").dropna()
+        k1, k2, k3 = st.columns(3)
+        k1.metric("Total Logged", len(log_df))
+        k2.metric("Avg CLV (%)", f"{clv_v.mean():.2f}%" if not clv_v.empty else "N/A")
+        k3.metric("Net Profit ($)", f"${pd.to_numeric(graded['net_profit'], errors='coerce').sum():.2f}")
