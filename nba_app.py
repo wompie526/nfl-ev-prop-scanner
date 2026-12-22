@@ -17,8 +17,9 @@ st.title("🏀 NBA +EV Prop Scanner, PrizePicks & CLV Tracker")
 
 LOG_FILE = "nba_ev_log.csv"
 ODDS_API_BASE = "https://" + "api" + ".the-odds-api.com"
-ESPN_NBA_BASE = "https://espn.com"
-ESPN_COMMON_NBA = "https://espn.com"
+ESPN_NBA_BASE = "https://" + "espn.com"
+ESPN_COMMON_NBA = "https://" + "espn.com"
+
 
 MAX_PROP_LEAD_HOURS = 24       # NBA lines open daily; 24h cutoff prevents wasted credits
 PRIZEPICKS_BREAKEVEN = 0.5434  # -119 implied probability
