@@ -132,7 +132,6 @@ def estimate_kalshi_fee_pct(implied_prob: float) -> float:
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_nba_team_and_rosters() -> tuple[dict, dict, dict, pd.DataFrame]:
-    """Fast 2-second load: fetches team Pace/Def and maps active player names to ESPN IDs."""
     headers = {"User-Agent": "Mozilla/5.0"}
     team_env, team_rows, team_ids = {}, [], []
     roster_lookup, norm_index = {}, {}
@@ -191,37 +190,37 @@ def load_nba_team_and_rosters() -> tuple[dict, dict, dict, pd.DataFrame]:
     except Exception:
         return {}, {}, {}, pd.DataFrame()
 
+def _extract_espn_events_recursive(obj, current_labels: list[str], out_rows: list):
+    """Recursively finds any 'events' list paired with 'names'/'labels' anywhere in ESPN JSON."""
+    if isinstance(obj, dict):
+        raw_lbl = obj.get("names") or obj.get("labels") or obj.get("displayNames")
+        lbls = [str(x).upper() for x in raw_lbl] if isinstance(raw_lbl, list) and raw_lbl else current_labels
+        if isinstance(obj.get("events"), list) and lbls:
+            for ev in obj["events"]:
+                if isinstance(ev, dict) and "stats" in ev:
+                    out_rows.append((ev, lbls))
+        for k, v in obj.items():
+            if k != "events" or not isinstance(v, list):
+                _extract_espn_events_recursive(v, lbls, out_rows)
+    elif isinstance(obj, list):
+        for item in obj:
+            _extract_espn_events_recursive(item, current_labels, out_rows)
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_single_nba_player_profile(athlete_id: str, team_abbr: str) -> dict | None:
-    """Fetches game logs on-demand with multi-schema ESPN JSON parsing."""
     headers = {"User-Agent": "Mozilla/5.0"}
     try:
         g_resp = requests.get(f"{ESPN_COMMON_NBA}/athletes/{athlete_id}/gamelog", headers=headers, timeout=10)
         if g_resp.status_code != 200:
-            return None
+            return {"_debug": f"HTTP {g_resp.status_code}"}
         g_data = g_resp.json()
 
-        # ESPN uses either names, labels, or displayNames for stat column headers
-        raw_labels = g_data.get("names") or g_data.get("labels") or g_data.get("displayNames") or []
-        labels = [str(x).upper() for x in raw_labels]
-
-        ev_meta = g_data.get("events", {})
         event_rows = []
+        _extract_espn_events_recursive(g_data, [], event_rows)
 
-        # Collect event stat arrays regardless of whether nested under seasonTypes or categories
-        for sb in g_data.get("seasonTypes", []):
-            for cat in sb.get("categories", []):
-                cat_labels = [str(x).upper() for x in (cat.get("names") or cat.get("labels") or labels)]
-                for ev_item in cat.get("events", []):
-                    event_rows.append((ev_item, cat_labels))
-
-        if not event_rows:
-            for cat in g_data.get("categories", []):
-                cat_labels = [str(x).upper() for x in (cat.get("names") or cat.get("labels") or labels)]
-                for ev_item in cat.get("events", []):
-                    event_rows.append((ev_item, cat_labels))
-
+        ev_meta = g_data.get("events", {}) if isinstance(g_data.get("events"), dict) else {}
         game_logs, fga_l, fta_l, pts_l = [], [], [], []
+
         for ev_item, row_labels in event_rows:
             vals = ev_item.get("stats", [])
             if not row_labels or len(vals) != len(row_labels):
@@ -253,7 +252,8 @@ def fetch_single_nba_player_profile(athlete_id: str, team_abbr: str) -> dict | N
             fga_l.append(fga); fta_l.append(fta); pts_l.append(pts)
 
         if len(game_logs) < 2:
-            return None
+            return {"_debug": f"Parsed {len(game_logs)} games from {len(event_rows)} rows (keys: {list(g_data.keys())[:4]})"}
+
         game_logs.reverse()
         n = len(game_logs)
         w = np.array([0.85 ** (n - 1 - i) for i in range(n)]); w /= w.sum()
@@ -272,11 +272,11 @@ def fetch_single_nba_player_profile(athlete_id: str, team_abbr: str) -> dict | N
             ws = max(np.sqrt(float(np.sum(w * ((vals - wm) ** 2)))), wm * 0.22, 0.65 if col == "FG3M" else 1.8)
             summary[col] = (wm, ws)
         return summary
-    except Exception:
-        return None
+    except Exception as e:
+        return {"_debug": str(e)[:60]}
 
 def passes_nba_minutes_floor(profile: dict | None, min_mpg: float, strict_floor: bool) -> bool:
-    if not strict_floor or not profile:
+    if not strict_floor or not profile or "_debug" in profile:
         return True
     return profile.get("recent_mpg", 0.0) >= min_mpg
 
@@ -295,7 +295,7 @@ def get_similar_def_hit_rate(
     opp_abbr: str,
     team_env: dict
 ) -> str:
-    if not profile or market_key not in MARKET_TO_STAT or not opp_abbr:
+    if not profile or "_debug" in profile or market_key not in MARKET_TO_STAT or not opp_abbr:
         return "N/A"
     stat_col, _ = MARKET_TO_STAT[market_key]
     game_logs = profile.get("game_logs", [])
@@ -320,7 +320,7 @@ def get_similar_def_hit_rate(
     return f"{hits}/{total} ({pct}%) vs {target_tier}"
 
 def resolve_nba_teams(profile: dict | None, home_abbr: str, away_abbr: str) -> tuple[str, str]:
-    if not profile:
+    if not profile or "_debug" in profile:
         return "", ""
     t = profile.get("team", "")
     if t == home_abbr:
@@ -364,7 +364,7 @@ def get_nba_model_probability(
     side: str,
     env_mult: float
 ) -> tuple[float | None, float | None]:
-    if not profile or market_key not in MARKET_TO_STAT:
+    if not profile or "_debug" in profile or market_key not in MARKET_TO_STAT:
         return None, None
     stat_col, dist_type = MARKET_TO_STAT[market_key]
     if stat_col not in profile:
@@ -650,7 +650,8 @@ def run_nba_prop_scanner(
             if pl not in local_prof_cache:
                 r_entry = match_roster_entry(pl, roster_lookup, norm_index)
                 if r_entry:
-                    local_prof_cache[pl] = fetch_single_nba_player_profile(r_entry["id"], r_entry["team"])
+                    raw_p = fetch_single_nba_player_profile(r_entry["id"], r_entry["team"])
+                    local_prof_cache[pl] = raw_p if (raw_p and "_debug" not in raw_p) else None
                 else:
                     local_prof_cache[pl] = None
             prof = local_prof_cache[pl]
@@ -848,10 +849,14 @@ with st.sidebar:
 
 roster_lookup, norm_index, team_env, team_df = load_nba_team_and_rosters()
 sample_status = ""
-if "Trae Young" in roster_lookup:
-    ty_prof = fetch_single_nba_player_profile(roster_lookup["Trae Young"]["id"], roster_lookup["Trae Young"]["team"])
-    if ty_prof:
-        sample_status = f" | Live Check (Trae Young): **{ty_prof['recent_mpg']} MPG, {ty_prof['usg_pct']}% USG**"
+if roster_lookup:
+    test_name = "Trae Young" if "Trae Young" in roster_lookup else next(iter(roster_lookup.keys()))
+    test_entry = roster_lookup[test_name]
+    ty_prof = fetch_single_nba_player_profile(test_entry["id"], test_entry["team"])
+    if ty_prof and "_debug" not in ty_prof:
+        sample_status = f" | Live Check ({test_name}): **{ty_prof['recent_mpg']} MPG, {ty_prof['usg_pct']}% USG**"
+    elif ty_prof and "_debug" in ty_prof:
+        sample_status = f" | Diagnostic ({test_name}): `{ty_prof['_debug']}`"
 st.caption(f"📊 ESPN NBA Database: **{len(team_env)} teams** & **{len(roster_lookup)} active players** loaded (0 API credits){sample_status}.")
 
 st.session_state.setdefault("nba_events", [])
