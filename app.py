@@ -565,6 +565,33 @@ def fetch_game_lines(api_key: str, time_from: str, time_to: str, event_ids_filte
         }
 
     return game_lines, str(credits)
+def get_confidence_badge(
+    true_prob: float,
+    ev_or_pp_edge: float,
+    sim_def_hit: str,
+    alert: str,
+    is_outlier: bool,
+    is_prizepicks: bool = False
+) -> str:
+    if is_outlier or "⚠️" in alert:
+        return "⚠️ Low"
+
+    # Extract hit percentage from strings like "4/5 (80%) vs Soft Def"
+    hit_pct = None
+    m = re.search(r"\((\d+)%\)", sim_def_hit)
+    if m and not sim_def_hit.startswith("0/0"):
+        hit_pct = int(m.group(1))
+
+    if hit_pct is not None and hit_pct < 40:
+        return "⚠️ Low"
+
+    strong_edge = (true_prob >= 56.5 and ev_or_pp_edge >= 2.0) if is_prizepicks else (ev_or_pp_edge >= 5.0)
+    strong_history = (hit_pct is None or hit_pct >= 50)
+
+    if strong_edge and strong_history:
+        return "🔥 High"
+    return "✅ Medium"
+
 def run_prop_scanner(
     api_key: str,
     bankroll: float,
