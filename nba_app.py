@@ -91,15 +91,15 @@ def normalize_player_name(name: str) -> str:
     cleaned = re.sub(r"\b(jr|sr|ii|iii|iv|v)\b", "", cleaned)
     return " ".join(cleaned.split())
 
-def match_player_profile(raw_name: str, player_profiles: dict, norm_index: dict) -> dict | None:
-    if raw_name in player_profiles:
-        return player_profiles[raw_name]
+def match_roster_entry(raw_name: str, roster_lookup: dict, norm_index: dict) -> dict | None:
+    if raw_name in roster_lookup:
+        return roster_lookup[raw_name]
     norm_target = normalize_player_name(raw_name)
     if norm_target in norm_index:
-        return player_profiles[norm_index[norm_target]]
+        return roster_lookup[norm_index[norm_target]]
     close = difflib.get_close_matches(norm_target, list(norm_index.keys()), n=1, cutoff=0.86)
     if close:
-        return player_profiles[norm_index[close[0]]]
+        return roster_lookup[norm_index[close[0]]]
     return None
 
 def american_to_implied(odds: int) -> float:
@@ -128,26 +128,21 @@ def estimate_kalshi_fee_pct(implied_prob: float) -> float:
     p = max(0.01, min(0.99, implied_prob))
     return round(0.07 * p * (1.0 - p) * 100, 2)
 
-# --- 2. CLOUD-FRIENDLY ESPN NBA ANALYTICS (MPG, USG%, TS%, PACE & SIMILAR DEF) ---
+# --- 2. FAST ON-DEMAND ESPN NBA ANALYTICS (MPG, USG%, TS%, PACE & SIMILAR DEF) ---
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def load_nba_analytics_data() -> tuple[dict, dict, dict, pd.DataFrame]:
-    """Fetches NBA team pace/defense and player game logs via cloud-friendly ESPN endpoints."""
+def load_nba_team_and_rosters() -> tuple[dict, dict, dict, pd.DataFrame]:
+    """Fast 2-second load: fetches team Pace/Def and maps active player names to ESPN IDs."""
     headers = {"User-Agent": "Mozilla/5.0"}
-    team_env = {}
-    team_rows = []
-    team_ids = []
+    team_env, team_rows, team_ids = {}, [], []
+    roster_lookup, norm_index = {}, {}
 
     try:
         t_resp = requests.get(f"{ESPN_NBA_BASE}/teams", params={"limit": 40}, headers=headers, timeout=15)
         if t_resp.status_code == 200:
-            sports = t_resp.json().get("sports", [])
-            leagues = sports[0].get("leagues", []) if sports else []
-            teams_raw = leagues[0].get("teams", []) if leagues else []
-            for item in teams_raw:
+            for item in t_resp.json().get("sports", [{}])[0].get("leagues", [{}])[0].get("teams", []):
                 t = item.get("team", {})
-                tid = t.get("id")
-                abbr = _norm_espn_abbr(t.get("abbreviation", ""))
+                tid, abbr = t.get("id"), _norm_espn_abbr(t.get("abbreviation", ""))
                 if tid and abbr:
                     team_ids.append((tid, abbr))
 
@@ -157,159 +152,97 @@ def load_nba_analytics_data() -> tuple[dict, dict, dict, pd.DataFrame]:
             for child in s_resp.json().get("children", []):
                 for entry in child.get("standings", {}).get("entries", []):
                     abbr = _norm_espn_abbr(entry.get("team", {}).get("abbreviation", ""))
-                    stats_dict = {s.get("name"): s.get("value") for s in entry.get("stats", [])}
-                    if "avgPointsFor" in stats_dict and "avgPointsAgainst" in stats_dict:
-                        ppg_map[abbr] = float(stats_dict["avgPointsFor"])
-                        oppg_map[abbr] = float(stats_dict["avgPointsAgainst"])
+                    st_d = {s.get("name"): s.get("value") for s in entry.get("stats", [])}
+                    if "avgPointsFor" in st_d and "avgPointsAgainst" in st_d:
+                        ppg_map[abbr], oppg_map[abbr] = float(st_d["avgPointsFor"]), float(st_d["avgPointsAgainst"])
 
-        league_ppg = float(np.mean(list(ppg_map.values()))) if ppg_map else 114.0
-        league_oppg = float(np.mean(list(oppg_map.values()))) if oppg_map else 114.0
+        lg_pf = float(np.mean(list(ppg_map.values()))) if ppg_map else 114.0
+        lg_pa = float(np.mean(list(oppg_map.values()))) if oppg_map else 114.0
 
-        for _, abbr in team_ids:
-            pf = ppg_map.get(abbr, league_ppg)
-            pa = oppg_map.get(abbr, league_oppg)
-            pace_proxy = round(99.5 * ((pf + pa) / (league_ppg + league_oppg)), 1)
+        for tid, abbr in team_ids:
+            pf, pa = ppg_map.get(abbr, lg_pf), oppg_map.get(abbr, lg_pa)
+            pace_est = round(99.5 * ((pf + pa) / (lg_pf + lg_pa)), 1)
             team_env[abbr] = {
-                "pace": pace_proxy,
-                "drtg": round(pa, 1),
-                "pace_mult": pace_proxy / 99.5,
-                "drtg_mult": 0.5 + 0.5 * (pa / league_oppg),
+                "pace": pace_est, "drtg": round(pa, 1),
+                "pace_mult": pace_est / 99.5, "drtg_mult": 0.5 + 0.5 * (pa / lg_pa),
             }
-            team_rows.append({
-                "Team": abbr,
-                "Pace_Est": pace_proxy,
-                "Off_PPG": round(pf, 1),
-                "Def_PPG_Allowed": round(pa, 1),
-            })
+            team_rows.append({"Team": abbr, "Pace_Est": pace_est, "Off_PPG": round(pf, 1), "Def_PPG_Allowed": round(pa, 1)})
+
+            r_resp = requests.get(f"{ESPN_NBA_BASE}/teams/{tid}/roster", headers=headers, timeout=10)
+            if r_resp.status_code == 200:
+                for ath in r_resp.json().get("athletes", []):
+                    aid, fname = ath.get("id"), ath.get("fullName", "")
+                    if aid and fname:
+                        roster_lookup[fname] = {"id": aid, "team": abbr}
+                        nk = normalize_player_name(fname)
+                        if nk:
+                            norm_index[nk] = fname
 
         team_df = pd.DataFrame(team_rows).sort_values("Pace_Est", ascending=False) if team_rows else pd.DataFrame()
-
-        player_profiles = {}
-        norm_index = {}
-
-        for tid, team_abbr in team_ids:
-            r_resp = requests.get(f"{ESPN_NBA_BASE}/teams/{tid}/roster", headers=headers, timeout=12)
-            if r_resp.status_code != 200:
-                continue
-            athletes = r_resp.json().get("athletes", [])
-            for ath in athletes:
-                aid = ath.get("id")
-                full_name = ath.get("fullName", "")
-                if not aid or not full_name:
-                    continue
-
-                g_resp = requests.get(f"{ESPN_COMMON_NBA}/athletes/{aid}/gamelog", headers=headers, timeout=10)
-                if g_resp.status_code != 200:
-                    continue
-                g_data = g_resp.json()
-                labels = g_data.get("names", [])
-                season_types = g_data.get("seasonTypes", [])
-                if not labels or not season_types:
-                    continue
-
-                events_meta = g_data.get("events", {})
-                game_logs = []
-                fga_list, fta_list, pts_list = [], [], []
-
-                for st_block in season_types:
-                    for cat in st_block.get("categories", []):
-                        for ev_item in cat.get("events", []):
-                            ev_id = str(ev_item.get("eventId", ""))
-                            vals = ev_item.get("stats", [])
-                            if len(vals) != len(labels):
-                                continue
-                            row_map = dict(zip(labels, vals))
-                            try:
-                                mins = float(str(row_map.get("MIN", "0")).split(":")[0])
-                            except Exception:
-                                mins = 0.0
-                            if mins < 8.0:
-                                continue
-
-                            def _parse_made(s):
-                                try:
-                                    return float(str(s).split("-")[0])
-                                except Exception:
-                                    return 0.0
-
-                            def _parse_att(s):
-                                try:
-                                    parts = str(s).split("-")
-                                    return float(parts[1]) if len(parts) > 1 else 0.0
-                                except Exception:
-                                    return 0.0
-
-                            pts = float(row_map.get("PTS", 0) or 0)
-                            reb = float(row_map.get("REB", 0) or 0)
-                            ast = float(row_map.get("AST", 0) or 0)
-                            fg3m = _parse_made(row_map.get("3PT", "0-0"))
-                            fga = _parse_att(row_map.get("FG", "0-0"))
-                            fta = _parse_att(row_map.get("FT", "0-0"))
-
-                            opp_raw = events_meta.get(ev_id, {}).get("opponent", {}).get("abbreviation", "")
-                            opp_abbr = _norm_espn_abbr(opp_raw)
-
-                            game_logs.append({
-                                "opp": opp_abbr,
-                                "PTS": pts,
-                                "REB": reb,
-                                "AST": ast,
-                                "PRA": pts + reb + ast,
-                                "FG3M": fg3m,
-                                "MIN": mins,
-                            })
-                            fga_list.append(fga)
-                            fta_list.append(fta)
-                            pts_list.append(pts)
-
-                if len(game_logs) < 3:
-                    continue
-
-                game_logs.reverse()
-                n = len(game_logs)
-                weights = np.array([0.85 ** (n - 1 - i) for i in range(n)])
-                weights /= weights.sum()
-
-                recent_5 = game_logs[-5:]
-                recent_mpg = float(np.mean([g["MIN"] for g in recent_5]))
-
-                tot_fga = sum(fga_list)
-                tot_fta = sum(fta_list)
-                tot_pts = sum(pts_list)
-                ts_denom = 2.0 * (tot_fga + 0.44 * tot_fta)
-                ts_pct = round((tot_pts / ts_denom) * 100, 1) if ts_denom > 0 else 0.0
-
-                avg_min_all = float(np.mean([g["MIN"] for g in game_logs]))
-                poss_used_pg = (tot_fga + 0.44 * tot_fta) / n
-                usg_proxy = round((poss_used_pg / max(avg_min_all, 1.0)) * 36.0 * 1.15, 1)
-
-                logs_df = pd.DataFrame(game_logs)
-                summary = {
-                    "team": team_abbr,
-                    "games": n,
-                    "recent_mpg": round(recent_mpg, 1),
-                    "usg_pct": usg_proxy,
-                    "ts_pct": ts_pct,
-                    "ftr_pct": round((tot_fta / tot_fga) * 100, 1) if tot_fga > 0 else 0.0,
-                    "game_logs": game_logs,
-                }
-
-                for stat_col in ["PTS", "REB", "AST", "PRA", "FG3M"]:
-                    vals = logs_df[stat_col].values
-                    w_mean = float(np.sum(weights * vals))
-                    w_var = float(np.sum(weights * ((vals - w_mean) ** 2)))
-                    w_std = max(np.sqrt(w_var), w_mean * 0.22, 0.65 if stat_col == "FG3M" else 1.8)
-                    summary[stat_col] = (w_mean, w_std)
-
-                player_profiles[full_name] = summary
-                nk = normalize_player_name(full_name)
-                if nk:
-                    norm_index[nk] = full_name
-
-        return player_profiles, norm_index, team_env, team_df
-
+        return roster_lookup, norm_index, team_env, team_df
     except Exception:
         return {}, {}, {}, pd.DataFrame()
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_single_nba_player_profile(athlete_id: str, team_abbr: str) -> dict | None:
+    """Fetches game logs on-demand only for players who appear in active prop lines."""
+    headers = {"User-Agent": "Mozilla/5.0"}
+    try:
+        g_resp = requests.get(f"{ESPN_COMMON_NBA}/athletes/{athlete_id}/gamelog", headers=headers, timeout=10)
+        if g_resp.status_code != 200:
+            return None
+        g_data = g_resp.json()
+        labels, s_types = g_data.get("names", []), g_data.get("seasonTypes", [])
+        if not labels or not s_types:
+            return None
+
+        ev_meta = g_data.get("events", {})
+        game_logs, fga_l, fta_l, pts_l = [], [], [], []
+        for sb in s_types:
+            for cat in sb.get("categories", []):
+                for ev_item in cat.get("events", []):
+                    vals = ev_item.get("stats", [])
+                    if len(vals) != len(labels):
+                        continue
+                    rm = dict(zip(labels, vals))
+                    try:
+                        mins = float(str(rm.get("MIN", "0")).split(":")[0])
+                    except Exception:
+                        mins = 0.0
+                    if mins < 8.0:
+                        continue
+                    pts, reb, ast = float(rm.get("PTS", 0) or 0), float(rm.get("REB", 0) or 0), float(rm.get("AST", 0) or 0)
+                    fg3m = float(str(rm.get("3PT", "0-0")).split("-")[0] or 0)
+                    fg_parts = str(rm.get("FG", "0-0")).split("-")
+                    ft_parts = str(rm.get("FT", "0-0")).split("-")
+                    fga = float(fg_parts[1]) if len(fg_parts) > 1 else 0.0
+                    fta = float(ft_parts[1]) if len(ft_parts) > 1 else 0.0
+                    opp_abbr = _norm_espn_abbr(ev_meta.get(str(ev_item.get("eventId", "")), {}).get("opponent", {}).get("abbreviation", ""))
+                    game_logs.append({"opp": opp_abbr, "PTS": pts, "REB": reb, "AST": ast, "PRA": pts + reb + ast, "FG3M": fg3m, "MIN": mins})
+                    fga_l.append(fga); fta_l.append(fta); pts_l.append(pts)
+
+        if len(game_logs) < 3:
+            return None
+        game_logs.reverse()
+        n = len(game_logs)
+        w = np.array([0.85 ** (n - 1 - i) for i in range(n)]); w /= w.sum()
+        recent_mpg = float(np.mean([g["MIN"] for g in game_logs[-5:]]))
+        tot_fga, tot_fta, tot_pts = sum(fga_l), sum(fta_l), sum(pts_l)
+        ts_denom = 2.0 * (tot_fga + 0.44 * tot_fta)
+        ts_pct = round((tot_pts / ts_denom) * 100, 1) if ts_denom > 0 else 0.0
+        avg_min = float(np.mean([g["MIN"] for g in game_logs]))
+        usg_proxy = round((((tot_fga + 0.44 * tot_fta) / n) / max(avg_min, 1.0)) * 36.0 * 1.15, 1)
+
+        logs_df = pd.DataFrame(game_logs)
+        summary = {"team": team_abbr, "games": n, "recent_mpg": round(recent_mpg, 1), "usg_pct": usg_proxy, "ts_pct": ts_pct, "game_logs": game_logs}
+        for col in ["PTS", "REB", "AST", "PRA", "FG3M"]:
+            vals = logs_df[col].values
+            wm = float(np.sum(w * vals))
+            ws = max(np.sqrt(float(np.sum(w * ((vals - wm) ** 2)))), wm * 0.22, 0.65 if col == "FG3M" else 1.8)
+            summary[col] = (wm, ws)
+        return summary
+    except Exception:
+        return None
 
 def passes_nba_minutes_floor(profile: dict | None, min_mpg: float, strict_floor: bool) -> bool:
     if not strict_floor or not profile:
@@ -599,7 +532,7 @@ def run_nba_prop_scanner(
     min_pp_prob: float,
     max_edge_cap: float,
     min_ev_pct: float,
-    player_profiles: dict,
+    roster_lookup: dict,
     norm_index: dict,
     team_env: dict,
     selected_event_ids: list[str] | None = None
@@ -625,6 +558,7 @@ def run_nba_prop_scanner(
     skipped_far, filtered_bench = 0, 0
     markets_str = ",".join(markets)
     regions_param = "us,eu,us_ex" if "kalshi" in allowed_books else "us,eu"
+    local_prof_cache = {}
 
     for ev in events:
         ev_id = ev["id"]
@@ -681,7 +615,14 @@ def run_nba_prop_scanner(
 
         for (mk, pl, pt), books in grouped.items():
             sharp_px = books.get("pinnacle", {})
-            prof = match_player_profile(pl, player_profiles, norm_index)
+
+            if pl not in local_prof_cache:
+                r_entry = match_roster_entry(pl, roster_lookup, norm_index)
+                if r_entry:
+                    local_prof_cache[pl] = fetch_single_nba_player_profile(r_entry["id"], r_entry["team"])
+                else:
+                    local_prof_cache[pl] = None
+            prof = local_prof_cache[pl]
 
             if not passes_nba_minutes_floor(prof, min_mpg_val, strict_mpg_floor):
                 filtered_bench += 1
@@ -855,7 +796,7 @@ with st.sidebar:
     strict_mpg_floor = st.checkbox("Enable Minutes Floor (Filter Bench)", value=True)
     min_mpg_val = st.slider("Min Recent MPG (Last 5 Games)", 18.0, 32.0, 24.0, 1.0)
     min_pp_prob_pct = st.slider("PrizePicks Min True Prob (%)", 54.5, 60.0, 55.5, 0.5)
-    min_ev_pct_input = st.slider("Kalshi / Book Min Net +EV (%)", 1.0, 10.0, 2.0, 0.5)
+    min_ev_pct_input = st.slider("Kalshi / Book Min Net +EV (%)", 0.5, 10.0, 1.5, 0.5)
     max_edge_cap_pct = st.slider("Outlier Sanity Cap (%)", 10.0, 25.0, 15.0, 1.0)
     model_weight = st.slider("Model vs. Pinnacle Weight", 0.0, 1.0, 0.50, 0.05)
 
@@ -874,7 +815,7 @@ with st.sidebar:
     use_env_scaling = st.checkbox("Use Pace, DRtg & Blowout Scaling", value=True)
     require_pinnacle = st.checkbox("Require Pinnacle Sharp Line", value=True)
 
-player_profiles, norm_index, team_env, team_df = load_nba_analytics_data()
+roster_lookup, norm_index, team_env, team_df = load_nba_team_and_rosters()
 st.session_state.setdefault("nba_events", [])
 st.session_state.setdefault("nba_cache", {})
 
@@ -930,7 +871,7 @@ if st.button("🚀 2. Run NBA +EV Prop Scan", type="primary", use_container_widt
                         api_key, bankroll, hours_ahead, model_weight, selected_markets, selected_books,
                         require_pinnacle, use_env_scaling, strict_mpg_floor, min_mpg_val,
                         min_pp_prob_pct / 100.0, max_edge_cap_pct / 100.0, min_ev_pct_input / 100.0,
-                        player_profiles, norm_index, team_env, selected_event_ids or None
+                        roster_lookup, norm_index, team_env, selected_event_ids or None
                     )
                     res_pkg = {"opps": opps, "pp_pool": pp_p, "slate_games": s_g, "credits": creds, "filtered_bench": filt_b}
                     st.session_state["nba_cache"][c_key] = {"ts": time.time(), "data": res_pkg}
@@ -954,8 +895,10 @@ tab_pp, tab_kalshi, tab_env, tab_clv = st.tabs([
 
 with tab_pp:
     st.subheader(f"NBA PrizePicks 5-Pick Flex (${unit_stake:.2f} Unit | 54.3% Break-Even)")
-    if not scan_data or not scan_data["pp_pool"]:
+    if not scan_data:
         st.info("Run an NBA scan to populate PrizePicks qualifiers.")
+    elif not scan_data["pp_pool"]:
+        st.warning(f"0 legs cleared your {min_pp_prob_pct}% PrizePicks probability threshold on the selected games.")
     else:
         slip = build_diversified_5pick_slip(scan_data["pp_pool"], 5)
         if slip:
@@ -966,8 +909,10 @@ with tab_pp:
 
 with tab_kalshi:
     st.subheader("Kalshi NBA Contracts & Sportsbook +EV")
-    if not scan_data or not scan_data["opps"]:
+    if not scan_data:
         st.info("Run an NBA scan to view Kalshi and sportsbook +EV edges.")
+    elif not scan_data["opps"]:
+        st.warning(f"0 Kalshi or sportsbook lines cleared +{min_ev_pct_input}% Net EV on the selected game(s). Try lowering Min Net +EV (%) or adding more games.")
     else:
         opps = scan_data["opps"]
         k_plays = [o for o in opps if o["best_book"] == "kalshi" and not o.get("is_outlier") and o.get("confidence") != "⚠️ Low"]
