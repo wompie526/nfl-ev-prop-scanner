@@ -190,21 +190,21 @@ def load_nba_team_and_rosters() -> tuple[dict, dict, dict, pd.DataFrame]:
     except Exception:
         return {}, {}, {}, pd.DataFrame()
 
-def _extract_espn_events_recursive(obj, current_labels: list[str], out_rows: list):
-    """Recursively finds any 'events' list paired with 'names'/'labels' anywhere in ESPN JSON."""
+def _extract_espn_events_recursive(obj, labels_list: list[str], names_list: list[str], out_rows: list):
+    """Recursively collects all game stat rows along with both labels and names arrays."""
     if isinstance(obj, dict):
-        raw_lbl = obj.get("names") or obj.get("labels") or obj.get("displayNames")
-        lbls = [str(x).upper() for x in raw_lbl] if isinstance(raw_lbl, list) and raw_lbl else current_labels
-        if isinstance(obj.get("events"), list) and lbls:
+        cur_lbls = [str(x).upper() for x in obj["labels"]] if isinstance(obj.get("labels"), list) and obj["labels"] else labels_list
+        cur_names = [str(x).lower() for x in obj["names"]] if isinstance(obj.get("names"), list) and obj["names"] else names_list
+        if isinstance(obj.get("events"), list):
             for ev in obj["events"]:
                 if isinstance(ev, dict) and "stats" in ev:
-                    out_rows.append((ev, lbls))
+                    out_rows.append((ev, cur_lbls, cur_names))
         for k, v in obj.items():
             if k != "events" or not isinstance(v, list):
-                _extract_espn_events_recursive(v, lbls, out_rows)
+                _extract_espn_events_recursive(v, cur_lbls, cur_names, out_rows)
     elif isinstance(obj, list):
         for item in obj:
-            _extract_espn_events_recursive(item, current_labels, out_rows)
+            _extract_espn_events_recursive(item, labels_list, names_list, out_rows)
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_single_nba_player_profile(athlete_id: str, team_abbr: str) -> dict | None:
@@ -216,29 +216,41 @@ def fetch_single_nba_player_profile(athlete_id: str, team_abbr: str) -> dict | N
         g_data = g_resp.json()
 
         event_rows = []
-        _extract_espn_events_recursive(g_data, [], event_rows)
+        _extract_espn_events_recursive(g_data, [], [], event_rows)
 
         ev_meta = g_data.get("events", {}) if isinstance(g_data.get("events"), dict) else {}
         game_logs, fga_l, fta_l, pts_l = [], [], [], []
 
-        for ev_item, row_labels in event_rows:
+        for ev_item, row_labels, row_names in event_rows:
             vals = ev_item.get("stats", [])
-            if not row_labels or len(vals) != len(row_labels):
+            if not vals:
                 continue
-            rm = dict(zip(row_labels, vals))
+
+            # Map whichever header list matches the length of vals
+            rm = {}
+            if len(row_labels) == len(vals):
+                rm.update(dict(zip(row_labels, vals)))
+            if len(row_names) == len(vals):
+                rm.update(dict(zip(row_names, vals)))
+            if not rm:
+                # Fallback: zip against whichever list is non-empty
+                hdr = row_labels if row_labels else row_names
+                rm = dict(zip(hdr, vals))
+
+            raw_min = str(rm.get("MIN") or rm.get("minutes") or "0")
             try:
-                mins = float(str(rm.get("MIN", "0")).split(":")[0])
+                mins = float(raw_min.split(":")[0])
             except Exception:
                 mins = 0.0
             if mins < 8.0:
                 continue
 
-            pts = float(rm.get("PTS", 0) or 0)
-            reb = float(rm.get("REB", 0) or 0)
-            ast = float(rm.get("AST", 0) or 0)
-            fg3_str = str(rm.get("3PT") or rm.get("3PM-3PA") or "0-0")
-            fg_str = str(rm.get("FG") or rm.get("FGM-FGA") or "0-0")
-            ft_str = str(rm.get("FT") or rm.get("FTM-FTA") or "0-0")
+            pts = float(rm.get("PTS") or rm.get("points") or 0)
+            reb = float(rm.get("REB") or rm.get("rebounds") or 0)
+            ast = float(rm.get("AST") or rm.get("assists") or 0)
+            fg3_str = str(rm.get("3PT") or rm.get("threePointFieldGoalsMade-threePointFieldGoalsAttempted") or "0-0")
+            fg_str = str(rm.get("FG") or rm.get("fieldGoalsMade-fieldGoalsAttempted") or "0-0")
+            ft_str = str(rm.get("FT") or rm.get("freeThrowsMade-freeThrowsAttempted") or "0-0")
 
             fg3m = float(fg3_str.split("-")[0] or 0)
             fg_parts = fg_str.split("-")
@@ -252,7 +264,9 @@ def fetch_single_nba_player_profile(athlete_id: str, team_abbr: str) -> dict | N
             fga_l.append(fga); fta_l.append(fta); pts_l.append(pts)
 
         if len(game_logs) < 2:
-            return {"_debug": f"Parsed {len(game_logs)} games from {len(event_rows)} rows (keys: {list(g_data.keys())[:4]})"}
+            sample_vals = event_rows[0][0].get("stats", [])[:4] if event_rows else []
+            sample_lbls = event_rows[0][1][:4] if event_rows else []
+            return {"_debug": f"0 games | lbls={sample_lbls} | vals={sample_vals}"}
 
         game_logs.reverse()
         n = len(game_logs)
