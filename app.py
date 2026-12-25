@@ -23,6 +23,7 @@ st.title("🏈 NFL High-Probability Prop Scanner & CLV Tracker")
 
 LOG_FILE = "nfl_ev_log.csv"
 ODDS_API_BASE = "https://" + "api" + ".the-odds-api.com"
+OPEN_METEO_URL = "/".join(["https:/", ".".join(["api", "open-meteo", "com"]), "v1", "forecast"])
 LEAGUE_AVG_TEAM_TOTAL = 22.5
 MAX_PROP_LEAD_HOURS = 48
 PRIZEPICKS_BREAKEVEN = 0.5434  # -119 implied probability
@@ -40,6 +41,26 @@ TEAM_NAME_TO_ABBR = {
     "New York Jets": "NYJ", "Philadelphia Eagles": "PHI", "Pittsburgh Steelers": "PIT",
     "San Francisco 49ers": "SF", "Seattle Seahawks": "SEA", "Tampa Bay Buccaneers": "TB",
     "Tennessee Titans": "TEN", "Washington Commanders": "WAS"
+}
+
+# Home stadium coordinates & indoor/retractable dome status (lat, lon, is_dome)
+NFL_STADIUMS = {
+    "ARI": (33.5276, -112.2626, True),  "ATL": (33.7554, -84.4006, True),
+    "BAL": (39.2780, -76.6227, False),  "BUF": (42.7738, -78.7870, False),
+    "CAR": (35.2258, -80.8528, False),  "CHI": (41.8623, -87.6167, False),
+    "CIN": (39.0955, -84.5161, False),  "CLE": (41.5061, -81.6995, False),
+    "DAL": (32.7473, -97.0945, True),   "DEN": (39.7439, -105.0201, False),
+    "DET": (42.3400, -83.0456, True),   "GB":  (44.5013, -88.0622, False),
+    "HOU": (29.6847, -95.4107, True),   "IND": (39.7601, -86.1639, True),
+    "JAX": (30.3240, -81.6373, False),  "KC":  (39.0489, -94.4839, False),
+    "LV":  (36.0909, -115.1833, True),  "LAC": (33.9535, -118.3392, True),
+    "LA":  (33.9535, -118.3392, True),  "MIA": (25.9580, -80.2389, False),
+    "MIN": (44.9736, -93.2575, True),   "NE":  (42.0909, -71.2643, False),
+    "NO":  (29.9511, -90.0812, True),   "NYG": (40.8128, -74.0742, False),
+    "NYJ": (40.8128, -74.0742, False),  "PHI": (39.9008, -75.1675, False),
+    "PIT": (40.4468, -80.0158, False),  "SF":  (37.4033, -121.9694, False),
+    "SEA": (47.5952, -122.3316, False), "TB":  (27.9759, -82.5033, False),
+    "TEN": (36.1665, -86.7713, False),  "WAS": (38.9076, -76.8645, False),
 }
 
 MARKET_TO_STAT = {
@@ -134,12 +155,62 @@ def estimate_kalshi_fee_pct(implied_prob: float) -> float:
     fee_dollars = 0.07 * p * (1.0 - p)
     return round(fee_dollars * 100, 2)
 
-# --- 2. NFL_DATA_PY BASELINES, USAGE FLOORS, CHARTS & SIMILAR DEFENSE HIT RATES ---
+# --- 1B. LIVE FREE STADIUM WEATHER & WIND FORECAST (OPEN-METEO) ---
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def fetch_stadium_weather(home_abbr: str, kickoff_iso: str) -> dict:
+    """Fetches free kickoff temperature, wind speed (mph), and precipitation via Open-Meteo."""
+    info = NFL_STADIUMS.get(home_abbr)
+    if not info:
+        return {"summary": "N/A", "wind_mph": 0.0, "temp_f": None, "precip": 0.0, "is_dome": False}
+
+    lat, lon, is_dome = info
+    if is_dome:
+        return {"summary": "🏟️ Dome", "wind_mph": 0.0, "temp_f": 70.0, "precip": 0.0, "is_dome": True}
+
+    try:
+        resp = requests.get(
+            OPEN_METEO_URL,
+            params={
+                "latitude": lat,
+                "longitude": lon,
+                "hourly": "temperature_2m,wind_speed_10m,precipitation_probability",
+                "temperature_unit": "fahrenheit",
+                "wind_speed_unit": "mph",
+                "timezone": "UTC",
+                "forecast_days": 7,
+            },
+            timeout=8,
+        )
+        if resp.status_code != 200:
+            return {"summary": "Outdoor (N/A)", "wind_mph": 0.0, "temp_f": None, "precip": 0.0, "is_dome": False}
+
+        hourly = resp.json().get("hourly", {})
+        times = hourly.get("time", [])
+        temps = hourly.get("temperature_2m", [])
+        winds = hourly.get("wind_speed_10m", [])
+        precips = hourly.get("precipitation_probability", [])
+        if not times:
+            return {"summary": "Outdoor (N/A)", "wind_mph": 0.0, "temp_f": None, "precip": 0.0, "is_dome": False}
+
+        target_prefix = kickoff_iso[:13] if kickoff_iso else ""
+        idx = next((i for i, t in enumerate(times) if t.startswith(target_prefix)), 0)
+        w_mph = round(float(winds[idx]), 1) if idx < len(winds) else 0.0
+        t_f = round(float(temps[idx])) if idx < len(temps) else None
+        p_prob = int(precips[idx]) if idx < len(precips) and precips[idx] is not None else 0
+
+        icon = "🌬️" if w_mph >= 15.0 else ("🌧️" if p_prob >= 50 else "☀️")
+        summary = f"{icon} {t_f}°F | {w_mph} mph wind | {p_prob}% precip"
+        return {"summary": summary, "wind_mph": w_mph, "temp_f": t_f, "precip": p_prob, "is_dome": False}
+    except Exception:
+        return {"summary": "Outdoor (N/A)", "wind_mph": 0.0, "temp_f": None, "precip": 0.0, "is_dome": False}
+
+# --- 2. NFL_DATA_PY BASELINES, USAGE FLOORS, FUNNEL TAGS & CHARTS ---
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def load_nfl_analytics_data(season: int) -> tuple[dict, dict, dict, pd.DataFrame, pd.DataFrame]:
+def load_nfl_analytics_data(season: int) -> tuple[dict, dict, dict, dict, pd.DataFrame, pd.DataFrame]:
     if not NFL_DATA_AVAILABLE:
-        return {}, {}, {}, pd.DataFrame(), pd.DataFrame()
+        return {}, {}, {}, {}, pd.DataFrame(), pd.DataFrame()
 
     active_season = season
     try:
@@ -149,11 +220,11 @@ def load_nfl_analytics_data(season: int) -> tuple[dict, dict, dict, pd.DataFrame
         try:
             df = nfl.import_weekly_data([active_season])
         except Exception:
-            return {}, {}, {}, pd.DataFrame(), pd.DataFrame()
+            return {}, {}, {}, {}, pd.DataFrame(), pd.DataFrame()
 
     df = df[df["season_type"] == "REG"].copy()
     if df.empty:
-        return {}, {}, {}, pd.DataFrame(), pd.DataFrame()
+        return {}, {}, {}, {}, pd.DataFrame(), pd.DataFrame()
 
     stat_cols = [
         "passing_yards", "passing_tds",
@@ -246,8 +317,24 @@ def load_nfl_analytics_data(season: int) -> tuple[dict, dict, dict, pd.DataFrame
         columns={"passing_yards": "Def_Pass_YPG_Allowed", "rushing_yards": "Def_Rush_YPG_Allowed"}
     )
 
+    # Identify Pass-Funnel vs Run-Funnel defenses
+    funnel_tags = {}
+    if not def_summary.empty:
+        lg_pass_allowed = def_summary["Def_Pass_YPG_Allowed"].mean()
+        lg_rush_allowed = def_summary["Def_Rush_YPG_Allowed"].mean()
+        for tm, row in def_summary.iterrows():
+            p_diff = row["Def_Pass_YPG_Allowed"] - lg_pass_allowed
+            r_diff = row["Def_Rush_YPG_Allowed"] - lg_rush_allowed
+            if r_diff <= -12.0 and p_diff >= 10.0:
+                funnel_tags[tm] = "🎯 Pass-Funnel Def"
+            elif p_diff <= -15.0 and r_diff >= 10.0:
+                funnel_tags[tm] = "🏃 Run-Funnel Def"
+            else:
+                funnel_tags[tm] = "Balanced Def"
+
     team_eff = off_summary.join(def_summary, how="outer").round(1).reset_index()
     team_eff.rename(columns={team_eff.columns[0]: "Team"}, inplace=True)
+    team_eff["Def_Style"] = team_eff["Team"].map(lambda x: funnel_tags.get(x, "Balanced Def"))
 
     try:
         inj_df = nfl.import_injuries([active_season])
@@ -257,7 +344,7 @@ def load_nfl_analytics_data(season: int) -> tuple[dict, dict, dict, pd.DataFrame
     except Exception:
         inj_df = pd.DataFrame()
 
-    return player_profiles, norm_index, dict(def_multipliers), team_eff, inj_df
+    return player_profiles, norm_index, dict(def_multipliers), funnel_tags, team_eff, inj_df
 
 def get_nfl_last10_chart_series(profile: dict | None, market_key: str) -> list[float]:
     if not profile or market_key not in MARKET_TO_STAT:
@@ -337,20 +424,31 @@ def compute_script_multiplier(
     market_key: str,
     team_implied_total: float | None,
     team_spread: float | None,
+    wind_mph: float = 0.0,
     use_script_scaling: bool = True
-) -> float:
-    if not use_script_scaling or team_implied_total is None:
-        return 1.0
+) -> tuple[float, str]:
+    if not use_script_scaling:
+        return 1.0, ""
 
-    ratio = team_implied_total / LEAGUE_AVG_TEAM_TOTAL
-    total_mult = 1.0 + 0.35 * (ratio - 1.0)
-    total_mult = max(0.88, min(1.14, total_mult))
+    mult = 1.0
+    if team_implied_total is not None:
+        ratio = team_implied_total / LEAGUE_AVG_TEAM_TOTAL
+        mult = max(0.88, min(1.14, 1.0 + 0.35 * (ratio - 1.0)))
 
     if market_key == "player_rush_yds" and team_spread is not None:
         spread_nudge = max(-0.06, min(0.06, -team_spread * 0.005))
-        return round(total_mult + spread_nudge, 4)
+        mult += spread_nudge
 
-    return round(total_mult, 4)
+    weather_note = ""
+    if wind_mph >= 15.0:
+        if market_key in ("player_pass_yds", "player_reception_yds", "player_pass_tds"):
+            mult *= 0.94
+            weather_note = f"⚠️ High Wind ({wind_mph} mph)"
+        elif market_key == "player_rush_yds":
+            mult *= 1.04
+            weather_note = f"🌬️ Wind Boost ({wind_mph} mph)"
+
+    return round(mult, 4), weather_note
 
 def get_model_probability(
     profile: dict | None,
@@ -452,7 +550,7 @@ def evaluate_sportsbook_bet(
     kelly_fraction: float = 0.25,
     max_edge_cap: float = 0.15,
     min_ev_pct: float = 0.01,
-    min_true_prob: float = 0.55
+    min_true_prob: float = 0.555
 ) -> dict | None:
     true_prob = prob_info["true_prob_raw"]
     if true_prob < min_true_prob:
@@ -499,7 +597,6 @@ def get_confidence_badge(
     alert: str,
     is_outlier: bool
 ) -> str:
-    """Grades confidence purely on true hit probability, defensive history, and clean injury/sharp status."""
     if is_outlier or "⚠️" in alert:
         return "⚠️ Low"
 
@@ -608,6 +705,7 @@ def run_prop_scanner(
     player_profiles: dict,
     norm_index: dict,
     def_multipliers: dict,
+    funnel_tags: dict,
     selected_event_ids: list[str] | None = None
 ) -> tuple[list[dict], list[dict], list[dict], str, int, int]:
     now_utc = datetime.now(timezone.utc)
@@ -641,8 +739,14 @@ def run_prop_scanner(
         kickoff = ev.get("commence_time", "")
         gl = game_lines_map.get(ev_id, {})
 
+        wx = fetch_stadium_weather(h_abbr, kickoff)
+        wind_mph = wx.get("wind_mph", 0.0)
+
         slate_games.append({
             "event_id": ev_id, "matchup": matchup,
+            "weather": wx.get("summary", "N/A"),
+            "home_def_style": funnel_tags.get(h_abbr, "Balanced Def"),
+            "away_def_style": funnel_tags.get(a_abbr, "Balanced Def"),
             "total": gl.get("total"), "home_spread": gl.get("home_spread"),
             "home_implied": gl.get("home_implied"), "away_implied": gl.get("away_implied"),
             "commence_time": kickoff
@@ -693,8 +797,10 @@ def run_prop_scanner(
             t_abbr, o_abbr = resolve_teams(prof, h_abbr, a_abbr)
             t_imp = gl.get("home_implied") if t_abbr == h_abbr else (gl.get("away_implied") if t_abbr == a_abbr else None)
             t_spr = gl.get("home_spread") if t_abbr == h_abbr else (gl.get("away_spread") if t_abbr == a_abbr else None)
-            s_mult = compute_script_multiplier(mk, t_imp, t_spr, use_script_scaling)
+            s_mult, wx_note = compute_script_multiplier(mk, t_imp, t_spr, wind_mph, use_script_scaling)
             last10_bars = get_nfl_last10_chart_series(prof, mk)
+            opp_funnel = funnel_tags.get(o_abbr, "")
+            funnel_note = opp_funnel if opp_funnel in ("🎯 Pass-Funnel Def", "🏃 Run-Funnel Def") else ""
 
             for sd in ("Over", "Under"):
                 opp_sd = "Under" if sd == "Over" else "Over"
@@ -708,16 +814,24 @@ def run_prop_scanner(
                 if not p_info:
                     continue
 
+                # Only treat wind as a warning when betting Overs into heavy wind
+                active_wx_note = wx_note if (sd == "Over" or "Boost" not in wx_note) else ""
+                if sd == "Under" and "High Wind" in active_wx_note:
+                    active_wx_note = f"🌬️ Wind Helps Under ({wind_mph} mph)"
+
+                combined_notes = " | ".join(filter(None, [p_info["alert"], active_wx_note, funnel_note]))
                 pp_edge = round((p_info["true_prob_raw"] - PRIZEPICKS_BREAKEVEN) * 100, 2)
                 is_pp_out = pp_edge > (max_edge_cap * 100)
-                pp_alert = "⚠️ Outlier — Check Injury/Line" if is_pp_out else p_info["alert"]
+                pp_alert = "⚠️ Outlier — Check Injury/Line" if is_pp_out else combined_notes
+
                 if p_info["true_prob_raw"] >= min_true_prob:
                     pp_conf = get_confidence_badge(p_info["true_prob"], sim_hit, pp_alert, is_pp_out)
                     prizepicks_pool.append({
                         "event_id": ev_id, "player": pl, "pick": f"{sd} {pt}", "confidence": pp_conf,
                         "market": MARKET_LABELS.get(mk, mk), "true_prob": p_info["true_prob"],
                         "pp_edge_pct": pp_edge, "proj_mean": proj_val, "last_10": last10_bars,
-                        "sim_def_hit": sim_hit, "matchup": matchup, "source": p_info["source"],
+                        "sim_def_hit": sim_hit, "weather": wx.get("summary", "N/A"),
+                        "matchup": matchup, "source": p_info["source"],
                         "is_outlier": is_pp_out, "alert": pp_alert
                     })
 
@@ -730,18 +844,19 @@ def run_prop_scanner(
 
                 ev_res = evaluate_sportsbook_bet(p_info, best_pr, bankroll, best_bk, 0.25, max_edge_cap, min_ev_pct, min_true_prob)
                 if ev_res:
-                    bk_conf = get_confidence_badge(ev_res["true_prob"], sim_hit, ev_res["alert"], ev_res["is_outlier"])
+                    bk_notes = " | ".join(filter(None, [ev_res["alert"], active_wx_note, funnel_note]))
+                    bk_conf = get_confidence_badge(ev_res["true_prob"], sim_hit, bk_notes, ev_res["is_outlier"])
                     opportunities.append({
                         "event_id": ev_id, "commence_time": kickoff, "matchup": matchup,
                         "player": pl, "team": t_abbr or "N/A", "vs_def": o_abbr or "N/A",
                         "market": mk, "market_label": MARKET_LABELS.get(mk, mk),
                         "side": sd, "point": pt, "pick": f"{sd} {pt}", "confidence": bk_conf,
                         "proj_mean": proj_val, "last_10": last10_bars, "sim_def_hit": sim_hit,
-                        "best_book": best_bk, "odds": best_pr, **ev_res
+                        "weather": wx.get("summary", "N/A"),
+                        "best_book": best_bk, "odds": best_pr, **ev_res, "alert": bk_notes
                     })
 
     conf_rank = {"🔥 High": 0, "✅ Medium": 1, "⚠️ Low": 2}
-    # Sort primarily by confidence tier, then strictly by highest True Win %
     opportunities.sort(key=lambda x: (conf_rank.get(x["confidence"], 1), -x["true_prob"], -x["ev_pct"]))
     prizepicks_pool.sort(key=lambda x: (conf_rank.get(x["confidence"], 1), -x["true_prob"]))
     return opportunities, prizepicks_pool, slate_games, str(credits_left), skipped_far, filtered_backups
@@ -881,10 +996,10 @@ with st.sidebar:
         default=["kalshi", "draftkings", "fanduel"]
     )
     hours_ahead = st.slider("Slate Window (Hours)", 12, 168, 72, 12)
-    use_script_scaling = st.checkbox("Use Vegas Game-Script Scaling", value=True)
+    use_script_scaling = st.checkbox("Use Vegas Script & Wind Scaling", value=True)
     require_pinnacle = st.checkbox("Require Pinnacle Sharp Line", value=True)
 
-player_profiles, norm_index, def_multipliers, team_eff, inj_df = load_nfl_analytics_data(datetime.now().year)
+player_profiles, norm_index, def_multipliers, funnel_tags, team_eff, inj_df = load_nfl_analytics_data(datetime.now().year)
 st.session_state.setdefault("slate_events", [])
 st.session_state.setdefault("scan_cache", {})
 
@@ -912,13 +1027,13 @@ with c2:
 n_games = len(selected_event_ids) if selected_event_ids else len(st.session_state["slate_events"])
 if n_games > 0:
     est = (1 if use_script_scaling else 0) + (n_games * len(selected_markets))
-    st.caption(f"💳 Estimated scan cost: **~{est} credits** (48h cutoff & 15-min cache active).")
+    st.caption(f"💳 Estimated scan cost: **~{est} credits** (48h cutoff, free Open-Meteo wind check & 15-min cache active).")
 
 with st.expander("⏱️ 60-Second Pre-Bet Sunday Checklist", expanded=False):
     st.markdown(f"""
     1. **Official Inactives (10s):** Confirm player & key teammates/defenders on the 90-min pregame report (8:30 / 11:30 / 3:50 PT).
     2. **Sharp Line Direction (15s):** Confirm Pinnacle is **-130 or shorter** toward our side (high probability).
-    3. **Wind & Weather (10s):** Outdoor games under **15 mph wind** before betting passing/receiving Overs.
+    3. **Wind & Weather (10s):** Outdoor games under **15 mph wind** before betting passing/receiving Overs (auto-flagged `🌬️` / `⚠️ High Wind`).
     4. **One Player, One Slip (15s):** Never duplicate a player across multiple Sunday tickets.
     5. **Stake Verified (10s):** Lock in **5-Pick Flex** at **${unit_stake:.2f}**.
     """)
@@ -934,13 +1049,13 @@ if st.button("🚀 2. Run High-Probability Prop Scan", type="primary", use_conta
             st.info("⚡ Loaded from 15-minute cache (0 API credits used).")
             st.session_state["last_scan"] = hit["data"]
         else:
-            with st.spinner("Scanning lines & ranking by highest True Hit Probability..."):
+            with st.spinner("Scanning lines, live stadium wind speeds, funnel defenses & True Hit Probabilities..."):
                 try:
                     opps, pp_p, s_g, creds, skip_f, filt_b = run_prop_scanner(
                         api_key, bankroll, hours_ahead, model_weight, selected_markets, selected_books,
                         require_pinnacle, use_script_scaling, strict_usage_floors, min_true_prob_pct / 100.0,
                         max_edge_cap_pct / 100.0, min_ev_pct_input / 100.0, 0.10,
-                        player_profiles, norm_index, def_multipliers, selected_event_ids or None
+                        player_profiles, norm_index, def_multipliers, funnel_tags, selected_event_ids or None
                     )
                     res_pkg = {"opps": opps, "pp_pool": pp_p, "slate_games": s_g, "credits": creds, "filtered_backups": filt_b}
                     st.session_state["scan_cache"][c_key] = {"ts": time.time(), "data": res_pkg}
@@ -956,10 +1071,10 @@ if scan_data:
     m3.metric("Backups Filtered", scan_data["filtered_backups"])
     m4.metric("API Credits Left", scan_data["credits"])
 
-st.caption("**Confidence Legend (Probability-First):** 🔥 **High** (58.0%+ True Win %, 50%+ Sim Def Hit, No Alerts) | ✅ **Medium** (55.5%+ True Win %) | ⚠️ **Low** (Outlier, Sharp Gap, or <40% Sim Def Hit)")
+st.caption("**Confidence Legend (Probability-First):** 🔥 **High** (58.0%+ True Win %, 50%+ Sim Def Hit, No Wind/Sharp Alerts) | ✅ **Medium** (55.5%+ True Win %) | ⚠️ **Low** (Outlier, High Wind Over, Sharp Gap, or <40% Sim Def Hit)")
 
 tab_pp, tab_kalshi, tab_matchup, tab_clv = st.tabs([
-    "🎯 PrizePicks 5-Pick Flex", "📈 Kalshi & Sportsbook High-Prob", "🏟️ Matchups & Injuries", "📒 CLV & Profit"
+    "🎯 PrizePicks 5-Pick Flex", "📈 Kalshi & Sportsbook High-Prob", "🏟️ Weather, Funnels & Injuries", "📒 CLV & Profit"
 ])
 
 with tab_pp:
@@ -973,12 +1088,12 @@ with tab_pp:
         if slip:
             st.markdown("#### Auto-Built Highest-Probability Slip (One Player, One Game)")
             st.dataframe(
-                pd.DataFrame(slip)[["confidence", "player", "pick", "market", "true_prob", "pp_edge_pct", "proj_mean", "last_10", "sim_def_hit", "matchup", "alert"]],
+                pd.DataFrame(slip)[["confidence", "player", "pick", "market", "true_prob", "pp_edge_pct", "proj_mean", "last_10", "sim_def_hit", "weather", "matchup", "alert"]],
                 column_config=PP_VISUAL_CONFIG, use_container_width=True, hide_index=True
             )
         st.markdown("#### All Qualifying Legs (Ranked by True Win %)")
         st.dataframe(
-            pd.DataFrame(scan_data["pp_pool"])[["confidence", "player", "pick", "market", "true_prob", "pp_edge_pct", "proj_mean", "last_10", "sim_def_hit", "matchup", "source", "alert"]],
+            pd.DataFrame(scan_data["pp_pool"])[["confidence", "player", "pick", "market", "true_prob", "pp_edge_pct", "proj_mean", "last_10", "sim_def_hit", "weather", "matchup", "source", "alert"]],
             column_config=PP_VISUAL_CONFIG, use_container_width=True, hide_index=True
         )
 
@@ -993,9 +1108,9 @@ with tab_kalshi:
         k_plays = [o for o in opps if o["best_book"] == "kalshi" and not o.get("is_outlier") and o.get("confidence") != "⚠️ Low"]
         if k_plays:
             tk = k_plays[0]
-            st.success(f"💎 **Highest-Probability Kalshi Play ({tk['confidence']}):** **{tk['player']} {tk['pick']}** ({tk['market_label']}) — True Win %: **{tk['true_prob']}%** vs Kalshi: **{tk['book_implied']}%** | Net +EV: **+{tk['ev_pct']}%** | vs Sim Def: **{tk['sim_def_hit']}**")
+            st.success(f"💎 **Highest-Probability Kalshi Play ({tk['confidence']}):** **{tk['player']} {tk['pick']}** ({tk['market_label']}) — True Win %: **{tk['true_prob']}%** vs Kalshi: **{tk['book_implied']}%** | Net +EV: **+{tk['ev_pct']}%** | {tk['weather']} | vs Sim Def: **{tk['sim_def_hit']}**")
         st.dataframe(
-            pd.DataFrame(opps)[["confidence", "player", "pick", "market_label", "best_book", "odds", "true_prob", "book_implied", "ev_pct", "proj_mean", "last_10", "sim_def_hit", "matchup", "alert"]],
+            pd.DataFrame(opps)[["confidence", "player", "pick", "market_label", "best_book", "odds", "true_prob", "book_implied", "ev_pct", "proj_mean", "last_10", "sim_def_hit", "weather", "matchup", "alert"]],
             column_config=BOOK_VISUAL_CONFIG, use_container_width=True, hide_index=True
         )
         labels = [f"{i+1}. [{o['confidence']}] {o['player']} {o['pick']} ({o['best_book']} @ {o['odds']}) | {o['true_prob']}% Win" for i, o in enumerate(opps)]
@@ -1006,10 +1121,13 @@ with tab_kalshi:
 
 with tab_matchup:
     if scan_data and scan_data["slate_games"]:
+        st.markdown("#### Upcoming Slate Weather, Wind Speeds & Funnel Defenses")
         st.dataframe(pd.DataFrame(scan_data["slate_games"]), use_container_width=True, hide_index=True)
     if not team_eff.empty:
+        st.markdown("#### Team Offensive & Defensive Funnel Profiles")
         st.dataframe(team_eff, use_container_width=True, hide_index=True)
     if not inj_df.empty:
+        st.markdown("#### Official Weekly Injury Report")
         cols = [c for c in ["team", "full_name", "position", "report_status", "practice_status"] if c in inj_df.columns]
         st.dataframe(inj_df[cols], use_container_width=True, hide_index=True)
 
