@@ -128,7 +128,7 @@ def estimate_kalshi_fee_pct(implied_prob: float) -> float:
     p = max(0.01, min(0.99, implied_prob))
     return round(0.07 * p * (1.0 - p) * 100, 2)
 
-# --- 2. FAST ON-DEMAND ESPN NBA ANALYTICS (MPG, USG%, TS%, PACE & SIMILAR DEF) ---
+# --- 2. FAST ON-DEMAND ESPN NBA ANALYTICS (MPG, USG%, TS%, PACE & CHARTS) ---
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_nba_team_and_rosters() -> tuple[dict, dict, dict, pd.DataFrame]:
@@ -191,7 +191,6 @@ def load_nba_team_and_rosters() -> tuple[dict, dict, dict, pd.DataFrame]:
         return {}, {}, {}, pd.DataFrame()
 
 def _extract_espn_events_recursive(obj, labels_list: list[str], names_list: list[str], out_rows: list):
-    """Recursively collects all game stat rows along with both labels and names arrays."""
     if isinstance(obj, dict):
         cur_lbls = [str(x).upper() for x in obj["labels"]] if isinstance(obj.get("labels"), list) and obj["labels"] else labels_list
         cur_names = [str(x).lower() for x in obj["names"]] if isinstance(obj.get("names"), list) and obj["names"] else names_list
@@ -212,7 +211,7 @@ def fetch_single_nba_player_profile(athlete_id: str, team_abbr: str) -> dict | N
     try:
         g_resp = requests.get(f"{ESPN_COMMON_NBA}/athletes/{athlete_id}/gamelog", headers=headers, timeout=10)
         if g_resp.status_code != 200:
-            return {"_debug": f"HTTP {g_resp.status_code}"}
+            return None
         g_data = g_resp.json()
 
         event_rows = []
@@ -226,14 +225,12 @@ def fetch_single_nba_player_profile(athlete_id: str, team_abbr: str) -> dict | N
             if not vals:
                 continue
 
-            # Map whichever header list matches the length of vals
             rm = {}
             if len(row_labels) == len(vals):
                 rm.update(dict(zip(row_labels, vals)))
             if len(row_names) == len(vals):
                 rm.update(dict(zip(row_names, vals)))
             if not rm:
-                # Fallback: zip against whichever list is non-empty
                 hdr = row_labels if row_labels else row_names
                 rm = dict(zip(hdr, vals))
 
@@ -264,9 +261,7 @@ def fetch_single_nba_player_profile(athlete_id: str, team_abbr: str) -> dict | N
             fga_l.append(fga); fta_l.append(fta); pts_l.append(pts)
 
         if len(game_logs) < 2:
-            sample_vals = event_rows[0][0].get("stats", [])[:4] if event_rows else []
-            sample_lbls = event_rows[0][1][:4] if event_rows else []
-            return {"_debug": f"0 games | lbls={sample_lbls} | vals={sample_vals}"}
+            return None
 
         game_logs.reverse()
         n = len(game_logs)
@@ -285,12 +280,19 @@ def fetch_single_nba_player_profile(athlete_id: str, team_abbr: str) -> dict | N
             wm = float(np.sum(w * vals))
             ws = max(np.sqrt(float(np.sum(w * ((vals - wm) ** 2)))), wm * 0.22, 0.65 if col == "FG3M" else 1.8)
             summary[col] = (wm, ws)
+            summary[f"{col}_last10"] = [float(x) for x in vals[-10:]]
         return summary
-    except Exception as e:
-        return {"_debug": str(e)[:60]}
+    except Exception:
+        return None
+
+def get_last10_chart_series(profile: dict | None, market_key: str) -> list[float]:
+    if not profile or market_key not in MARKET_TO_STAT:
+        return []
+    stat_col, _ = MARKET_TO_STAT[market_key]
+    return profile.get(f"{stat_col}_last10", [])
 
 def passes_nba_minutes_floor(profile: dict | None, min_mpg: float, strict_floor: bool) -> bool:
-    if not strict_floor or not profile or "_debug" in profile:
+    if not strict_floor or not profile:
         return True
     return profile.get("recent_mpg", 0.0) >= min_mpg
 
@@ -309,7 +311,7 @@ def get_similar_def_hit_rate(
     opp_abbr: str,
     team_env: dict
 ) -> str:
-    if not profile or "_debug" in profile or market_key not in MARKET_TO_STAT or not opp_abbr:
+    if not profile or market_key not in MARKET_TO_STAT or not opp_abbr:
         return "N/A"
     stat_col, _ = MARKET_TO_STAT[market_key]
     game_logs = profile.get("game_logs", [])
@@ -334,7 +336,7 @@ def get_similar_def_hit_rate(
     return f"{hits}/{total} ({pct}%) vs {target_tier}"
 
 def resolve_nba_teams(profile: dict | None, home_abbr: str, away_abbr: str) -> tuple[str, str]:
-    if not profile or "_debug" in profile:
+    if not profile:
         return "", ""
     t = profile.get("team", "")
     if t == home_abbr:
@@ -378,7 +380,7 @@ def get_nba_model_probability(
     side: str,
     env_mult: float
 ) -> tuple[float | None, float | None]:
-    if not profile or "_debug" in profile or market_key not in MARKET_TO_STAT:
+    if not profile or market_key not in MARKET_TO_STAT:
         return None, None
     stat_col, dist_type = MARKET_TO_STAT[market_key]
     if stat_col not in profile:
@@ -664,8 +666,7 @@ def run_nba_prop_scanner(
             if pl not in local_prof_cache:
                 r_entry = match_roster_entry(pl, roster_lookup, norm_index)
                 if r_entry:
-                    raw_p = fetch_single_nba_player_profile(r_entry["id"], r_entry["team"])
-                    local_prof_cache[pl] = raw_p if (raw_p and "_debug" not in raw_p) else None
+                    local_prof_cache[pl] = fetch_single_nba_player_profile(r_entry["id"], r_entry["team"])
                 else:
                     local_prof_cache[pl] = None
             prof = local_prof_cache[pl]
@@ -681,6 +682,7 @@ def run_nba_prop_scanner(
             mpg_disp = prof.get("recent_mpg", "N/A") if prof else "N/A"
             usg_disp = f"{prof.get('usg_pct', 0)}%" if prof else "N/A"
             ts_disp = f"{prof.get('ts_pct', 0)}%" if prof else "N/A"
+            last10_bars = get_last10_chart_series(prof, mk)
 
             for sd in ("Over", "Under"):
                 opp_sd = "Under" if sd == "Over" else "Over"
@@ -708,8 +710,8 @@ def run_nba_prop_scanner(
                     prizepicks_pool.append({
                         "event_id": ev_id, "player": pl, "pick": f"{sd} {pt}", "confidence": pp_conf,
                         "market": MARKET_LABELS.get(mk, mk), "true_prob": p_info["true_prob"],
-                        "pp_edge_pct": pp_edge, "proj_mean": proj_val, "mpg": mpg_disp,
-                        "usg": usg_disp, "ts": ts_disp, "sim_def_hit": sim_hit,
+                        "pp_edge_pct": pp_edge, "proj_mean": proj_val, "last_10": last10_bars,
+                        "mpg": mpg_disp, "usg": usg_disp, "ts": ts_disp, "sim_def_hit": sim_hit,
                         "matchup": matchup, "is_outlier": is_pp_out, "alert": pp_alert
                     })
 
@@ -728,7 +730,8 @@ def run_nba_prop_scanner(
                         "event_id": ev_id, "commence_time": kickoff, "matchup": matchup,
                         "player": pl, "market": mk, "market_label": MARKET_LABELS.get(mk, mk),
                         "side": sd, "point": pt, "pick": f"{sd} {pt}", "confidence": bk_conf,
-                        "proj_mean": proj_val, "mpg": mpg_disp, "usg": usg_disp, "ts": ts_disp,
+                        "proj_mean": proj_val, "last_10": last10_bars,
+                        "mpg": mpg_disp, "usg": usg_disp, "ts": ts_disp,
                         "sim_def_hit": sim_hit, "best_book": best_bk, "odds": best_pr,
                         **ev_res, "alert": merged_alert
                     })
@@ -828,7 +831,19 @@ def build_diversified_5pick_slip(pool: list[dict], max_legs: int = 5) -> list[di
                 break
     return slip
 
-# --- 6. SIDEBAR & UI ---
+# --- 6. VISUAL COLUMN CONFIG & SIDEBAR UI ---
+
+PP_VISUAL_CONFIG = {
+    "true_prob": st.column_config.ProgressColumn("True Win %", format="%.1f%%", min_value=50.0, max_value=68.0),
+    "pp_edge_pct": st.column_config.ProgressColumn("Edge vs 54.3%", format="+%.2f%%", min_value=0.0, max_value=15.0),
+    "last_10": st.column_config.BarChartColumn("Last 10 Games", y_min=0),
+}
+
+BOOK_VISUAL_CONFIG = {
+    "true_prob": st.column_config.ProgressColumn("True Win %", format="%.1f%%", min_value=45.0, max_value=70.0),
+    "ev_pct": st.column_config.ProgressColumn("Net +EV %", format="+%.2f%%", min_value=0.0, max_value=15.0),
+    "last_10": st.column_config.BarChartColumn("Last 10 Games", y_min=0),
+}
 
 with st.sidebar:
     st.header("⚙️ NBA Scanner & Bankroll")
@@ -867,10 +882,8 @@ if roster_lookup:
     test_name = "Trae Young" if "Trae Young" in roster_lookup else next(iter(roster_lookup.keys()))
     test_entry = roster_lookup[test_name]
     ty_prof = fetch_single_nba_player_profile(test_entry["id"], test_entry["team"])
-    if ty_prof and "_debug" not in ty_prof:
+    if ty_prof:
         sample_status = f" | Live Check ({test_name}): **{ty_prof['recent_mpg']} MPG, {ty_prof['usg_pct']}% USG**"
-    elif ty_prof and "_debug" in ty_prof:
-        sample_status = f" | Diagnostic ({test_name}): `{ty_prof['_debug']}`"
 st.caption(f"📊 ESPN NBA Database: **{len(team_env)} teams** & **{len(roster_lookup)} active players** loaded (0 API credits){sample_status}.")
 
 st.session_state.setdefault("nba_events", [])
@@ -922,7 +935,7 @@ if st.button("🚀 2. Run NBA +EV Prop Scan", type="primary", use_container_widt
             st.info("⚡ Loaded from 15-minute cache (0 API credits used).")
             st.session_state["last_nba_scan"] = hit["data"]
         else:
-            with st.spinner("Scanning NBA lines, MPG floors, USG%, TS%, Pace & DRtg tiers..."):
+            with st.spinner("Scanning NBA lines, 10-game charts, MPG floors, USG%, TS%, Pace & DRtg tiers..."):
                 try:
                     opps, pp_p, s_g, creds, skip_f, filt_b = run_nba_prop_scanner(
                         api_key, bankroll, hours_ahead, model_weight, selected_markets, selected_books,
@@ -960,9 +973,15 @@ with tab_pp:
         slip = build_diversified_5pick_slip(scan_data["pp_pool"], 5)
         if slip:
             st.markdown("#### Auto-Built Diversified Slip (One Player, One Game)")
-            st.dataframe(pd.DataFrame(slip)[["confidence", "player", "pick", "market", "true_prob", "pp_edge_pct", "proj_mean", "mpg", "usg", "ts", "sim_def_hit", "matchup", "alert"]], use_container_width=True, hide_index=True)
+            st.dataframe(
+                pd.DataFrame(slip)[["confidence", "player", "pick", "market", "true_prob", "pp_edge_pct", "proj_mean", "last_10", "mpg", "usg", "ts", "sim_def_hit", "matchup", "alert"]],
+                column_config=PP_VISUAL_CONFIG, use_container_width=True, hide_index=True
+            )
         st.markdown("#### All Qualifying NBA Legs")
-        st.dataframe(pd.DataFrame(scan_data["pp_pool"])[["confidence", "player", "pick", "market", "true_prob", "pp_edge_pct", "proj_mean", "mpg", "usg", "ts", "sim_def_hit", "matchup", "alert"]], use_container_width=True, hide_index=True)
+        st.dataframe(
+            pd.DataFrame(scan_data["pp_pool"])[["confidence", "player", "pick", "market", "true_prob", "pp_edge_pct", "proj_mean", "last_10", "mpg", "usg", "ts", "sim_def_hit", "matchup", "alert"]],
+            column_config=PP_VISUAL_CONFIG, use_container_width=True, hide_index=True
+        )
 
 with tab_kalshi:
     st.subheader("Kalshi NBA Contracts & Sportsbook +EV")
@@ -976,7 +995,10 @@ with tab_kalshi:
         if k_plays:
             tk = k_plays[0]
             st.success(f"💎 **Kalshi Top NBA Conviction Play ({tk['confidence']}):** **{tk['player']} {tk['pick']}** ({tk['market_label']}) — True Prob: **{tk['true_prob']}%** vs Kalshi: **{tk['book_implied']}%** | Net +EV: **+{tk['ev_pct']}%** | MPG: **{tk['mpg']}** | USG: **{tk['usg']}** | vs Sim Def: **{tk['sim_def_hit']}**")
-        st.dataframe(pd.DataFrame(opps)[["confidence", "player", "pick", "market_label", "best_book", "odds", "true_prob", "book_implied", "ev_pct", "proj_mean", "mpg", "usg", "ts", "sim_def_hit", "matchup", "alert"]], use_container_width=True, hide_index=True)
+        st.dataframe(
+            pd.DataFrame(opps)[["confidence", "player", "pick", "market_label", "best_book", "odds", "true_prob", "book_implied", "ev_pct", "proj_mean", "last_10", "mpg", "usg", "ts", "sim_def_hit", "matchup", "alert"]],
+            column_config=BOOK_VISUAL_CONFIG, use_container_width=True, hide_index=True
+        )
         labels = [f"{i+1}. [{o['confidence']}] {o['player']} {o['pick']} ({o['best_book']} @ {o['odds']}) | +{o['ev_pct']}% EV" for i, o in enumerate(opps)]
         idx = st.selectbox("Log NBA Play to CLV Tracker", range(len(labels)), format_func=lambda i: labels[i])
         if st.button("💾 Log Selected NBA Play"):
