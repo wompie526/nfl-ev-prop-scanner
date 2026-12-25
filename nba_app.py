@@ -12,8 +12,8 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
 # --- PAGE CONFIG ---
-st.set_page_config(page_title="NBA +EV Prop Scanner, PrizePicks & CLV", layout="wide")
-st.title("🏀 NBA +EV Prop Scanner, PrizePicks & CLV Tracker")
+st.set_page_config(page_title="NBA High-Probability Prop Scanner & CLV", layout="wide")
+st.title("🏀 NBA High-Probability Prop Scanner & CLV Tracker")
 
 LOG_FILE = "nba_ev_log.csv"
 ODDS_API_BASE = "https://" + "api" + ".the-odds-api.com"
@@ -406,13 +406,13 @@ def get_nba_model_probability(
     prob_over = max(0.02, min(0.98, prob_over))
     return (prob_over if side == "Over" else (1.0 - prob_over)), proj_disp
 
-# --- 3. BLENDED +EV, CONFIDENCE BADGE & KELLY EVALUATOR ---
+# --- 3. TRUE HIT PROBABILITY, CONFIDENCE BADGE & KELLY EVALUATOR ---
 
 def compute_blended_probability(
     model_prob: float | None,
     sharp_side_odds: int | None,
     sharp_opp_odds: int | None,
-    model_weight: float = 0.50,
+    model_weight: float = 0.40,
     require_pinnacle: bool = True,
     divergence_threshold: float = 0.10
 ) -> dict | None:
@@ -457,9 +457,13 @@ def evaluate_sportsbook_bet(
     book_key: str = "",
     kelly_fraction: float = 0.25,
     max_edge_cap: float = 0.15,
-    min_ev_pct: float = 0.02
+    min_ev_pct: float = 0.01,
+    min_true_prob: float = 0.555
 ) -> dict | None:
     true_prob = prob_info["true_prob_raw"]
+    if true_prob < min_true_prob:
+        return None
+
     target_implied = american_to_implied(target_odds)
     b = american_to_decimal(target_odds) - 1
 
@@ -487,12 +491,11 @@ def evaluate_sportsbook_bet(
 
 def get_confidence_badge(
     true_prob: float,
-    ev_or_pp_edge: float,
     sim_def_hit: str,
     alert: str,
-    is_outlier: bool,
-    is_prizepicks: bool = False
+    is_outlier: bool
 ) -> str:
+    """Grades confidence purely on true hit probability, defensive history, and clean injury/sharp status."""
     if is_outlier or "⚠️" in alert:
         return "⚠️ Low"
     hit_pct = None
@@ -501,8 +504,7 @@ def get_confidence_badge(
         hit_pct = int(m.group(1))
     if hit_pct is not None and hit_pct < 40:
         return "⚠️ Low"
-    strong_edge = (true_prob >= 56.5 and ev_or_pp_edge >= 2.0) if is_prizepicks else (ev_or_pp_edge >= 4.0)
-    if strong_edge and (hit_pct is None or hit_pct >= 50):
+    if true_prob >= 58.0 and (hit_pct is None or hit_pct >= 50):
         return "🔥 High"
     return "✅ Medium"
 # --- 4. CREDIT-OPTIMIZED NBA ODDS API SCANNER ---
@@ -576,7 +578,7 @@ def run_nba_prop_scanner(
     use_env_scaling: bool,
     strict_mpg_floor: bool,
     min_mpg_val: float,
-    min_pp_prob: float,
+    min_true_prob: float,
     max_edge_cap: float,
     min_ev_pct: float,
     roster_lookup: dict,
@@ -705,8 +707,8 @@ def run_nba_prop_scanner(
                 is_pp_out = pp_edge > (max_edge_cap * 100)
                 pp_alert = "⚠️ Outlier — Check Injury/Line" if is_pp_out else base_alert
 
-                if p_info["true_prob_raw"] >= min_pp_prob:
-                    pp_conf = get_confidence_badge(p_info["true_prob"], pp_edge, sim_hit, pp_alert, is_pp_out, is_prizepicks=True)
+                if p_info["true_prob_raw"] >= min_true_prob:
+                    pp_conf = get_confidence_badge(p_info["true_prob"], sim_hit, pp_alert, is_pp_out)
                     prizepicks_pool.append({
                         "event_id": ev_id, "player": pl, "pick": f"{sd} {pt}", "confidence": pp_conf,
                         "market": MARKET_LABELS.get(mk, mk), "true_prob": p_info["true_prob"],
@@ -722,10 +724,10 @@ def run_nba_prop_scanner(
                 if not best_bk:
                     continue
 
-                ev_res = evaluate_sportsbook_bet(p_info, best_pr, bankroll, best_bk, 0.25, max_edge_cap, min_ev_pct)
+                ev_res = evaluate_sportsbook_bet(p_info, best_pr, bankroll, best_bk, 0.25, max_edge_cap, min_ev_pct, min_true_prob)
                 if ev_res:
                     merged_alert = ev_res["alert"] or blowout_note
-                    bk_conf = get_confidence_badge(ev_res["true_prob"], ev_res["ev_pct"], sim_hit, merged_alert, ev_res["is_outlier"], is_prizepicks=False)
+                    bk_conf = get_confidence_badge(ev_res["true_prob"], sim_hit, merged_alert, ev_res["is_outlier"])
                     opportunities.append({
                         "event_id": ev_id, "commence_time": kickoff, "matchup": matchup,
                         "player": pl, "market": mk, "market_label": MARKET_LABELS.get(mk, mk),
@@ -737,7 +739,8 @@ def run_nba_prop_scanner(
                     })
 
     conf_rank = {"🔥 High": 0, "✅ Medium": 1, "⚠️ Low": 2}
-    opportunities.sort(key=lambda x: (conf_rank.get(x["confidence"], 1), -x["ev_pct"]))
+    # Sort primarily by confidence tier, then strictly by highest True Win %
+    opportunities.sort(key=lambda x: (conf_rank.get(x["confidence"], 1), -x["true_prob"], -x["ev_pct"]))
     prizepicks_pool.sort(key=lambda x: (conf_rank.get(x["confidence"], 1), -x["true_prob"]))
     return opportunities, prizepicks_pool, slate_games, credits_left, skipped_far, filtered_bench
 
@@ -834,19 +837,19 @@ def build_diversified_5pick_slip(pool: list[dict], max_legs: int = 5) -> list[di
 # --- 6. VISUAL COLUMN CONFIG & SIDEBAR UI ---
 
 PP_VISUAL_CONFIG = {
-    "true_prob": st.column_config.ProgressColumn("True Win %", format="%.1f%%", min_value=50.0, max_value=68.0),
+    "true_prob": st.column_config.ProgressColumn("True Win %", format="%.1f%%", min_value=50.0, max_value=70.0),
     "pp_edge_pct": st.column_config.ProgressColumn("Edge vs 54.3%", format="+%.2f%%", min_value=0.0, max_value=15.0),
     "last_10": st.column_config.BarChartColumn("Last 10 Games", y_min=0),
 }
 
 BOOK_VISUAL_CONFIG = {
-    "true_prob": st.column_config.ProgressColumn("True Win %", format="%.1f%%", min_value=45.0, max_value=70.0),
+    "true_prob": st.column_config.ProgressColumn("True Win %", format="%.1f%%", min_value=50.0, max_value=70.0),
     "ev_pct": st.column_config.ProgressColumn("Net +EV %", format="+%.2f%%", min_value=0.0, max_value=15.0),
     "last_10": st.column_config.BarChartColumn("Last 10 Games", y_min=0),
 }
 
 with st.sidebar:
-    st.header("⚙️ NBA Scanner & Bankroll")
+    st.header("⚙️ High-Prob NBA Scanner")
     api_key = st.text_input("The Odds API Key", value=load_api_key_from_secrets(), type="password")
     bankroll = st.number_input("Bankroll ($)", min_value=5.0, value=10.0, step=5.0)
     heat_check = st.toggle("🔥 Post-Win Heat Check ($5 Unit)", value=False)
@@ -856,10 +859,10 @@ with st.sidebar:
     st.divider()
     strict_mpg_floor = st.checkbox("Enable Minutes Floor (Filter Bench)", value=True)
     min_mpg_val = st.slider("Min Recent MPG (Last 5 Games)", 18.0, 32.0, 24.0, 1.0)
-    min_pp_prob_pct = st.slider("PrizePicks Min True Prob (%)", 54.5, 60.0, 55.5, 0.5)
-    min_ev_pct_input = st.slider("Kalshi / Book Min Net +EV (%)", 0.5, 10.0, 1.5, 0.5)
+    min_true_prob_pct = st.slider("Min True Hit Probability (%)", 52.0, 62.0, 55.5, 0.5)
+    min_ev_pct_input = st.slider("Kalshi / Book Min Net +EV (%)", 0.0, 10.0, 1.0, 0.5)
     max_edge_cap_pct = st.slider("Outlier Sanity Cap (%)", 10.0, 25.0, 15.0, 1.0)
-    model_weight = st.slider("Model vs. Pinnacle Weight", 0.0, 1.0, 0.50, 0.05)
+    model_weight = st.slider("Model vs. Pinnacle Weight (Sharp-First = 0.40)", 0.0, 1.0, 0.40, 0.05)
 
     st.divider()
     selected_markets = st.multiselect(
@@ -921,26 +924,26 @@ with st.expander("⏱️ 60-Second Pre-Bet NBA Checklist", expanded=False):
     2. **Blowout Check (10s):** Avoid star Overs when the spread is **11.5+ points** (4th-quarter bench risk).
     3. **Back-to-Back Fatigue (10s):** Check if the team played last night before taking heavy minutes/points Overs.
     4. **One Player, One Slip (15s):** Never repeat the same player across multiple **${unit_stake:.2f}** 5-Pick Flex slips.
-    5. **Sharp Line Direction (10s):** Confirm Pinnacle is **-125 or shorter** toward our pick (or higher than Kalshi price).
+    5. **Sharp Line Direction (10s):** Confirm Pinnacle is **-130 or shorter** toward our pick (high probability).
     """)
 
-if st.button("🚀 2. Run NBA +EV Prop Scan", type="primary", use_container_width=True):
+if st.button("🚀 2. Run High-Probability NBA Scan", type="primary", use_container_width=True):
     if not api_key or not selected_markets:
         st.error("Ensure API key is set and at least one market is selected.")
     else:
         c_key = (tuple(sorted(selected_event_ids)), tuple(sorted(selected_markets)), tuple(sorted(selected_books)),
-                 hours_ahead, use_env_scaling, strict_mpg_floor, min_mpg_val, model_weight, min_pp_prob_pct, min_ev_pct_input)
+                 hours_ahead, use_env_scaling, strict_mpg_floor, min_mpg_val, model_weight, min_true_prob_pct, min_ev_pct_input)
         hit = st.session_state["nba_cache"].get(c_key)
         if hit and (time.time() - hit["ts"] < CACHE_TTL_SECONDS):
             st.info("⚡ Loaded from 15-minute cache (0 API credits used).")
             st.session_state["last_nba_scan"] = hit["data"]
         else:
-            with st.spinner("Scanning NBA lines, 10-game charts, MPG floors, USG%, TS%, Pace & DRtg tiers..."):
+            with st.spinner("Scanning NBA lines & ranking by highest True Hit Probability..."):
                 try:
                     opps, pp_p, s_g, creds, skip_f, filt_b = run_nba_prop_scanner(
                         api_key, bankroll, hours_ahead, model_weight, selected_markets, selected_books,
                         require_pinnacle, use_env_scaling, strict_mpg_floor, min_mpg_val,
-                        min_pp_prob_pct / 100.0, max_edge_cap_pct / 100.0, min_ev_pct_input / 100.0,
+                        min_true_prob_pct / 100.0, max_edge_cap_pct / 100.0, min_ev_pct_input / 100.0,
                         roster_lookup, norm_index, team_env, selected_event_ids or None
                     )
                     res_pkg = {"opps": opps, "pp_pool": pp_p, "slate_games": s_g, "credits": creds, "filtered_bench": filt_b}
@@ -952,54 +955,54 @@ if st.button("🚀 2. Run NBA +EV Prop Scan", type="primary", use_container_widt
 scan_data = st.session_state.get("last_nba_scan")
 if scan_data:
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Kalshi / Book +EV", len(scan_data["opps"]))
-    m2.metric("PrizePicks Qualifiers", len(scan_data["pp_pool"]))
+    m1.metric("High-Prob Kalshi/Books", len(scan_data["opps"]))
+    m2.metric("High-Prob PrizePicks", len(scan_data["pp_pool"]))
     m3.metric("Low-MPG Bench Filtered", scan_data["filtered_bench"])
     m4.metric("API Credits Left", scan_data["credits"])
 
-st.caption("**Confidence Legend:** 🔥 **High** (56.5%+ Prob / +4% Net EV, 50%+ Sim Def Hit, No Alerts) | ✅ **Medium** (Clears +EV Floor) | ⚠️ **Low** (Outlier, Blowout/Sharp Gap, or <40% Sim Def Hit)")
+st.caption("**Confidence Legend (Probability-First):** 🔥 **High** (58.0%+ True Win %, 50%+ Sim Def Hit, No Alerts) | ✅ **Medium** (55.5%+ True Win %) | ⚠️ **Low** (Outlier, Blowout/Sharp Gap, or <40% Sim Def Hit)")
 
 tab_pp, tab_kalshi, tab_env, tab_clv = st.tabs([
-    "🎯 PrizePicks 5-Pick Flex", "📈 Kalshi & Sportsbook +EV", "⚡ Pace, DRtg & Spreads", "📒 NBA CLV & Profit"
+    "🎯 PrizePicks 5-Pick Flex", "📈 Kalshi & Sportsbook High-Prob", "⚡ Pace, DRtg & Spreads", "📒 NBA CLV & Profit"
 ])
 
 with tab_pp:
-    st.subheader(f"NBA PrizePicks 5-Pick Flex (${unit_stake:.2f} Unit | 54.3% Break-Even)")
+    st.subheader(f"NBA PrizePicks 5-Pick Flex (${unit_stake:.2f} Unit | Sorted by Highest Win %)")
     if not scan_data:
         st.info("Run an NBA scan to populate PrizePicks qualifiers.")
     elif not scan_data["pp_pool"]:
-        st.warning(f"0 legs cleared your {min_pp_prob_pct}% PrizePicks probability threshold on the selected games.")
+        st.warning(f"0 legs cleared your {min_true_prob_pct}% True Hit Probability threshold on the selected games.")
     else:
         slip = build_diversified_5pick_slip(scan_data["pp_pool"], 5)
         if slip:
-            st.markdown("#### Auto-Built Diversified Slip (One Player, One Game)")
+            st.markdown("#### Auto-Built Highest-Probability Slip (One Player, One Game)")
             st.dataframe(
                 pd.DataFrame(slip)[["confidence", "player", "pick", "market", "true_prob", "pp_edge_pct", "proj_mean", "last_10", "mpg", "usg", "ts", "sim_def_hit", "matchup", "alert"]],
                 column_config=PP_VISUAL_CONFIG, use_container_width=True, hide_index=True
             )
-        st.markdown("#### All Qualifying NBA Legs")
+        st.markdown("#### All Qualifying NBA Legs (Ranked by True Win %)")
         st.dataframe(
             pd.DataFrame(scan_data["pp_pool"])[["confidence", "player", "pick", "market", "true_prob", "pp_edge_pct", "proj_mean", "last_10", "mpg", "usg", "ts", "sim_def_hit", "matchup", "alert"]],
             column_config=PP_VISUAL_CONFIG, use_container_width=True, hide_index=True
         )
 
 with tab_kalshi:
-    st.subheader("Kalshi NBA Contracts & Sportsbook +EV")
+    st.subheader("Kalshi NBA Contracts & Sportsbooks (Sorted by Highest True Win %)")
     if not scan_data:
-        st.info("Run an NBA scan to view Kalshi and sportsbook +EV edges.")
+        st.info("Run an NBA scan to view Kalshi and sportsbook high-probability plays.")
     elif not scan_data["opps"]:
-        st.warning(f"0 Kalshi or sportsbook lines cleared +{min_ev_pct_input}% Net EV on the selected game(s). Try lowering Min Net +EV (%) or adding more games.")
+        st.warning(f"0 Kalshi or sportsbook lines cleared {min_true_prob_pct}% Win % and +{min_ev_pct_input}% Net EV. Try lowering Min True Hit Probability (%).")
     else:
         opps = scan_data["opps"]
         k_plays = [o for o in opps if o["best_book"] == "kalshi" and not o.get("is_outlier") and o.get("confidence") != "⚠️ Low"]
         if k_plays:
             tk = k_plays[0]
-            st.success(f"💎 **Kalshi Top NBA Conviction Play ({tk['confidence']}):** **{tk['player']} {tk['pick']}** ({tk['market_label']}) — True Prob: **{tk['true_prob']}%** vs Kalshi: **{tk['book_implied']}%** | Net +EV: **+{tk['ev_pct']}%** | MPG: **{tk['mpg']}** | USG: **{tk['usg']}** | vs Sim Def: **{tk['sim_def_hit']}**")
+            st.success(f"💎 **Highest-Probability Kalshi Play ({tk['confidence']}):** **{tk['player']} {tk['pick']}** ({tk['market_label']}) — True Win %: **{tk['true_prob']}%** vs Kalshi: **{tk['book_implied']}%** | Net +EV: **+{tk['ev_pct']}%** | MPG: **{tk['mpg']}** | USG: **{tk['usg']}** | vs Sim Def: **{tk['sim_def_hit']}**")
         st.dataframe(
             pd.DataFrame(opps)[["confidence", "player", "pick", "market_label", "best_book", "odds", "true_prob", "book_implied", "ev_pct", "proj_mean", "last_10", "mpg", "usg", "ts", "sim_def_hit", "matchup", "alert"]],
             column_config=BOOK_VISUAL_CONFIG, use_container_width=True, hide_index=True
         )
-        labels = [f"{i+1}. [{o['confidence']}] {o['player']} {o['pick']} ({o['best_book']} @ {o['odds']}) | +{o['ev_pct']}% EV" for i, o in enumerate(opps)]
+        labels = [f"{i+1}. [{o['confidence']}] {o['player']} {o['pick']} ({o['best_book']} @ {o['odds']}) | {o['true_prob']}% Win" for i, o in enumerate(opps)]
         idx = st.selectbox("Log NBA Play to CLV Tracker", range(len(labels)), format_func=lambda i: labels[i])
         if st.button("💾 Log Selected NBA Play"):
             log_play_to_csv(opps[idx], custom_stake=unit_stake)
