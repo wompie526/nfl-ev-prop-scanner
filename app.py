@@ -110,11 +110,6 @@ def american_to_implied(odds: int) -> float:
 def american_to_decimal(odds: int) -> float:
     return 1 + (100 / abs(odds)) if odds < 0 else 1 + (odds / 100)
 
-def decimal_to_american(dec: float) -> int:
-    if dec >= 2.0:
-        return int(round((dec - 1) * 100))
-    return int(round(-100 / (dec - 1)))
-
 def power_devig(over_odds: int, under_odds: int) -> tuple[float, float]:
     p_over = american_to_implied(over_odds)
     p_under = american_to_implied(under_odds)
@@ -139,7 +134,7 @@ def estimate_kalshi_fee_pct(implied_prob: float) -> float:
     fee_dollars = 0.07 * p * (1.0 - p)
     return round(fee_dollars * 100, 2)
 
-# --- 2. NFL_DATA_PY BASELINES, USAGE FLOORS & SIMILAR DEFENSE HIT RATES ---
+# --- 2. NFL_DATA_PY BASELINES, USAGE FLOORS, CHARTS & SIMILAR DEFENSE HIT RATES ---
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_nfl_analytics_data(season: int) -> tuple[dict, dict, dict, pd.DataFrame, pd.DataFrame]:
@@ -233,6 +228,7 @@ def load_nfl_analytics_data(season: int) -> tuple[dict, dict, dict, pd.DataFrame
             w_var = float(np.sum(weights * ((vals - w_mean) ** 2)))
             w_std = max(np.sqrt(w_var), w_mean * 0.25, 0.35 if "tds" in col else 2.5)
             stats_summary[col] = (w_mean, w_std)
+            stats_summary[f"{col}_last10"] = [float(x) for x in vals[-10:]]
 
         player_profiles[player_name] = stats_summary
         norm_key = normalize_player_name(player_name)
@@ -262,6 +258,12 @@ def load_nfl_analytics_data(season: int) -> tuple[dict, dict, dict, pd.DataFrame
         inj_df = pd.DataFrame()
 
     return player_profiles, norm_index, dict(def_multipliers), team_eff, inj_df
+
+def get_nfl_last10_chart_series(profile: dict | None, market_key: str) -> list[float]:
+    if not profile or market_key not in MARKET_TO_STAT:
+        return []
+    stat_col, _, _ = MARKET_TO_STAT[market_key]
+    return profile.get(f"{stat_col}_last10", [])
 
 def passes_usage_floor(profile: dict | None, market_key: str, strict_floors: bool) -> tuple[bool, str]:
     if not strict_floors or not profile:
@@ -397,7 +399,7 @@ def get_model_probability(
     prob = prob_over if side == "Over" else (1.0 - prob_over)
     return prob, proj_display, round(combined_mult, 3)
 
-# --- 3. BLENDED +EV & KELLY EVALUATOR ---
+# --- 3. BLENDED +EV, CONFIDENCE BADGE & KELLY EVALUATOR ---
 
 def compute_blended_probability(
     model_prob: float | None = None,
@@ -487,16 +489,43 @@ def evaluate_sportsbook_bet(
         "stake": round(stake, 2)
     }
 
-# --- 4. CREDIT-OPTIMIZED ODDS API HELPERS & CONFIDENCE BADGE ---
+def get_confidence_badge(
+    true_prob: float,
+    ev_or_pp_edge: float,
+    sim_def_hit: str,
+    alert: str,
+    is_outlier: bool,
+    is_prizepicks: bool = False
+) -> str:
+    if is_outlier or "⚠️" in alert:
+        return "⚠️ Low"
+
+    hit_pct = None
+    m = re.search(r"\((\d+)%\)", sim_def_hit)
+    if m and not sim_def_hit.startswith("0/0"):
+        hit_pct = int(m.group(1))
+
+    if hit_pct is not None and hit_pct < 40:
+        return "⚠️ Low"
+
+    strong_edge = (true_prob >= 56.5 and ev_or_pp_edge >= 2.0) if is_prizepicks else (ev_or_pp_edge >= 4.0)
+    strong_history = (hit_pct is None or hit_pct >= 50)
+
+    if strong_edge and strong_history:
+        return "🔥 High"
+    return "✅ Medium"
+
+# --- 4. CREDIT-OPTIMIZED ODDS API HELPERS ---
 
 def fetch_upcoming_events_free(api_key: str, hours_ahead: int) -> tuple[list[dict], str]:
     now_utc = datetime.now(timezone.utc)
     cutoff_utc = now_utc + timedelta(hours=hours_ahead)
     time_from = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
     time_to = cutoff_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    events_url = "/".join([ODDS_API_BASE, "v4", "sports", "americanfootball_nfl", "events"])
 
     resp = requests.get(
-        f"{ODDS_API_BASE}/v4/sports/americanfootball_nfl/events",
+        events_url,
         params={"apiKey": api_key, "commenceTimeFrom": time_from, "commenceTimeTo": time_to},
         timeout=15
     )
@@ -518,11 +547,8 @@ def fetch_game_lines(api_key: str, time_from: str, time_to: str, event_ids_filte
     if event_ids_filter:
         params["eventIds"] = ",".join(event_ids_filter)
 
-    resp = requests.get(
-        f"{ODDS_API_BASE}/v4/sports/americanfootball_nfl/odds",
-        params=params,
-        timeout=15
-    )
+    odds_url = "/".join([ODDS_API_BASE, "v4", "sports", "americanfootball_nfl", "odds"])
+    resp = requests.get(odds_url, params=params, timeout=15)
     credits = resp.headers.get("x-requests-remaining", "N/A")
     if resp.status_code != 200:
         return {}, str(credits)
@@ -565,32 +591,6 @@ def fetch_game_lines(api_key: str, time_from: str, time_to: str, event_ids_filte
         }
 
     return game_lines, str(credits)
-
-def get_confidence_badge(
-    true_prob: float,
-    ev_or_pp_edge: float,
-    sim_def_hit: str,
-    alert: str,
-    is_outlier: bool,
-    is_prizepicks: bool = False
-) -> str:
-    if is_outlier or "⚠️" in alert:
-        return "⚠️ Low"
-
-    hit_pct = None
-    m = re.search(r"\((\d+)%\)", sim_def_hit)
-    if m and not sim_def_hit.startswith("0/0"):
-        hit_pct = int(m.group(1))
-
-    if hit_pct is not None and hit_pct < 40:
-        return "⚠️ Low"
-
-    strong_edge = (true_prob >= 56.5 and ev_or_pp_edge >= 2.0) if is_prizepicks else (ev_or_pp_edge >= 5.0)
-    strong_history = (hit_pct is None or hit_pct >= 50)
-
-    if strong_edge and strong_history:
-        return "🔥 High"
-    return "✅ Medium"
 def run_prop_scanner(
     api_key: str,
     bankroll: float,
@@ -662,8 +662,9 @@ def run_prop_scanner(
         except Exception:
             pass
 
+        ev_odds_url = "/".join([ODDS_API_BASE, "v4", "sports", "americanfootball_nfl", "events", ev_id, "odds"])
         resp = requests.get(
-            f"{ODDS_API_BASE}/v4/sports/americanfootball_nfl/events/{ev_id}/odds",
+            ev_odds_url,
             params={"apiKey": api_key, "regions": regions_param, "markets": markets_str, "oddsFormat": "american"},
             timeout=15
         )
@@ -693,6 +694,7 @@ def run_prop_scanner(
             t_imp = gl.get("home_implied") if t_abbr == h_abbr else (gl.get("away_implied") if t_abbr == a_abbr else None)
             t_spr = gl.get("home_spread") if t_abbr == h_abbr else (gl.get("away_spread") if t_abbr == a_abbr else None)
             s_mult = compute_script_multiplier(mk, t_imp, t_spr, use_script_scaling)
+            last10_bars = get_nfl_last10_chart_series(prof, mk)
 
             for sd in ("Over", "Under"):
                 opp_sd = "Under" if sd == "Over" else "Over"
@@ -714,9 +716,9 @@ def run_prop_scanner(
                     prizepicks_pool.append({
                         "event_id": ev_id, "player": pl, "pick": f"{sd} {pt}", "confidence": pp_conf,
                         "market": MARKET_LABELS.get(mk, mk), "true_prob": p_info["true_prob"],
-                        "pp_edge_pct": pp_edge, "proj_mean": proj_val, "sim_def_hit": sim_hit,
-                        "matchup": matchup, "source": p_info["source"], "is_outlier": is_pp_out,
-                        "alert": pp_alert
+                        "pp_edge_pct": pp_edge, "proj_mean": proj_val, "last_10": last10_bars,
+                        "sim_def_hit": sim_hit, "matchup": matchup, "source": p_info["source"],
+                        "is_outlier": is_pp_out, "alert": pp_alert
                     })
 
                 best_bk, best_pr = None, -99999
@@ -734,7 +736,7 @@ def run_prop_scanner(
                         "player": pl, "team": t_abbr or "N/A", "vs_def": o_abbr or "N/A",
                         "market": mk, "market_label": MARKET_LABELS.get(mk, mk),
                         "side": sd, "point": pt, "pick": f"{sd} {pt}", "confidence": bk_conf,
-                        "proj_mean": proj_val, "sim_def_hit": sim_hit,
+                        "proj_mean": proj_val, "last_10": last10_bars, "sim_def_hit": sim_hit,
                         "best_book": best_bk, "odds": best_pr, **ev_res
                     })
 
@@ -788,8 +790,9 @@ def update_closing_lines(api_key: str) -> int:
     updated = 0
     for ev_id, grp in pending.groupby("event_id"):
         mkts = ",".join(grp["market"].unique())
+        close_url = "/".join([ODDS_API_BASE, "v4", "sports", "americanfootball_nfl", "events", ev_id, "odds"])
         r = requests.get(
-            f"{ODDS_API_BASE}/v4/sports/americanfootball_nfl/events/{ev_id}/odds",
+            close_url,
             params={"apiKey": api_key, "regions": "eu", "markets": mkts, "oddsFormat": "american"},
             timeout=15
         )
@@ -836,7 +839,19 @@ def build_diversified_5pick_slip(pool: list[dict], max_legs: int = 5) -> list[di
                 break
     return slip
 
-# --- 6. SIDEBAR & UI ---
+# --- 6. VISUAL COLUMN CONFIG & SIDEBAR UI ---
+
+PP_VISUAL_CONFIG = {
+    "true_prob": st.column_config.ProgressColumn("True Win %", format="%.1f%%", min_value=50.0, max_value=68.0),
+    "pp_edge_pct": st.column_config.ProgressColumn("Edge vs 54.3%", format="+%.2f%%", min_value=0.0, max_value=15.0),
+    "last_10": st.column_config.BarChartColumn("Last 10 Games", y_min=0),
+}
+
+BOOK_VISUAL_CONFIG = {
+    "true_prob": st.column_config.ProgressColumn("True Win %", format="%.1f%%", min_value=45.0, max_value=70.0),
+    "ev_pct": st.column_config.ProgressColumn("Net +EV %", format="+%.2f%%", min_value=0.0, max_value=15.0),
+    "last_10": st.column_config.BarChartColumn("Last 10 Games", y_min=0),
+}
 
 with st.sidebar:
     st.header("⚙️ Scanner & Bankroll")
@@ -849,7 +864,7 @@ with st.sidebar:
     st.divider()
     strict_usage_floors = st.checkbox("Enable Strict Starter Usage Floors", value=True)
     min_pp_prob_pct = st.slider("PrizePicks Min True Prob (%)", 54.5, 60.0, 55.5, 0.5)
-    min_ev_pct_input = st.slider("Kalshi / Book Min Net +EV (%)", 1.0, 10.0, 4.0, 0.5)
+    min_ev_pct_input = st.slider("Kalshi / Book Min Net +EV (%)", 0.5, 10.0, 2.0, 0.5)
     max_edge_cap_pct = st.slider("Outlier Sanity Cap (%)", 10.0, 25.0, 15.0, 1.0)
     model_weight = st.slider("Model vs. Pinnacle Weight", 0.0, 1.0, 0.60, 0.05)
 
@@ -918,7 +933,7 @@ if st.button("🚀 2. Run +EV Prop Scan", type="primary", use_container_width=Tr
             st.info("⚡ Loaded from 15-minute cache (0 API credits used).")
             st.session_state["last_scan"] = hit["data"]
         else:
-            with st.spinner("Scanning lines, usage floors, confidence tiers & similar defense hit rates..."):
+            with st.spinner("Scanning lines, 10-game charts, usage floors, confidence tiers & similar defense hit rates..."):
                 try:
                     opps, pp_p, s_g, creds, skip_f, filt_b = run_prop_scanner(
                         api_key, bankroll, hours_ahead, model_weight, selected_markets, selected_books,
@@ -940,7 +955,7 @@ if scan_data:
     m3.metric("Backups Filtered", scan_data["filtered_backups"])
     m4.metric("API Credits Left", scan_data["credits"])
 
-st.caption("**Confidence Legend:** 🔥 **High** (56.5%+ Prob / +5% Net EV, 50%+ Sim Def Hit, No Alerts) | ✅ **Medium** (Clears +EV Floor) | ⚠️ **Low** (Outlier, Sharp Gap, or <40% Sim Def Hit)")
+st.caption("**Confidence Legend:** 🔥 **High** (56.5%+ Prob / +4% Net EV, 50%+ Sim Def Hit, No Alerts) | ✅ **Medium** (Clears +EV Floor) | ⚠️ **Low** (Outlier, Sharp Gap, or <40% Sim Def Hit)")
 
 tab_pp, tab_kalshi, tab_matchup, tab_clv = st.tabs([
     "🎯 PrizePicks 5-Pick Flex", "📈 Kalshi & Sportsbook +EV", "🏟️ Matchups & Injuries", "📒 CLV & Profit"
@@ -948,27 +963,40 @@ tab_pp, tab_kalshi, tab_matchup, tab_clv = st.tabs([
 
 with tab_pp:
     st.subheader(f"PrizePicks 5-Pick Flex (${unit_stake:.2f} Unit | 54.3% Break-Even)")
-    if not scan_data or not scan_data["pp_pool"]:
+    if not scan_data:
         st.info("Run a scan to view PrizePicks qualifiers.")
+    elif not scan_data["pp_pool"]:
+        st.warning(f"0 legs cleared your {min_pp_prob_pct}% PrizePicks probability threshold on the active games.")
     else:
         slip = build_diversified_5pick_slip(scan_data["pp_pool"], 5)
         if slip:
             st.markdown("#### Auto-Built Diversified Slip (One Player, One Game)")
-            st.dataframe(pd.DataFrame(slip)[["confidence", "player", "pick", "market", "true_prob", "pp_edge_pct", "proj_mean", "sim_def_hit", "matchup", "alert"]], use_container_width=True, hide_index=True)
+            st.dataframe(
+                pd.DataFrame(slip)[["confidence", "player", "pick", "market", "true_prob", "pp_edge_pct", "proj_mean", "last_10", "sim_def_hit", "matchup", "alert"]],
+                column_config=PP_VISUAL_CONFIG, use_container_width=True, hide_index=True
+            )
         st.markdown("#### All Qualifying Legs")
-        st.dataframe(pd.DataFrame(scan_data["pp_pool"])[["confidence", "player", "pick", "market", "true_prob", "pp_edge_pct", "proj_mean", "sim_def_hit", "matchup", "source", "alert"]], use_container_width=True, hide_index=True)
+        st.dataframe(
+            pd.DataFrame(scan_data["pp_pool"])[["confidence", "player", "pick", "market", "true_prob", "pp_edge_pct", "proj_mean", "last_10", "sim_def_hit", "matchup", "source", "alert"]],
+            column_config=PP_VISUAL_CONFIG, use_container_width=True, hide_index=True
+        )
 
 with tab_kalshi:
     st.subheader("Kalshi Contracts & Sportsbook +EV")
-    if not scan_data or not scan_data["opps"]:
+    if not scan_data:
         st.info("Run a scan to view Kalshi and sportsbook +EV edges.")
+    elif not scan_data["opps"]:
+        st.warning(f"0 Kalshi or sportsbook lines cleared +{min_ev_pct_input}% Net EV on the active games. Try lowering Min Net +EV (%).")
     else:
         opps = scan_data["opps"]
         k_plays = [o for o in opps if o["best_book"] == "kalshi" and not o.get("is_outlier") and o.get("confidence") != "⚠️ Low"]
         if k_plays:
             tk = k_plays[0]
             st.success(f"💎 **Kalshi Top Conviction Play ({tk['confidence']}):** **{tk['player']} {tk['pick']}** ({tk['market_label']}) — True Prob: **{tk['true_prob']}%** vs Kalshi: **{tk['book_implied']}%** | Net +EV: **+{tk['ev_pct']}%** | vs Sim Def: **{tk['sim_def_hit']}**")
-        st.dataframe(pd.DataFrame(opps)[["confidence", "player", "pick", "market_label", "best_book", "odds", "true_prob", "book_implied", "ev_pct", "proj_mean", "sim_def_hit", "matchup", "alert"]], use_container_width=True, hide_index=True)
+        st.dataframe(
+            pd.DataFrame(opps)[["confidence", "player", "pick", "market_label", "best_book", "odds", "true_prob", "book_implied", "ev_pct", "proj_mean", "last_10", "sim_def_hit", "matchup", "alert"]],
+            column_config=BOOK_VISUAL_CONFIG, use_container_width=True, hide_index=True
+        )
         labels = [f"{i+1}. [{o['confidence']}] {o['player']} {o['pick']} ({o['best_book']} @ {o['odds']}) | +{o['ev_pct']}% EV" for i, o in enumerate(opps)]
         idx = st.selectbox("Log Play to CLV Tracker", range(len(labels)), format_func=lambda i: labels[i])
         if st.button("💾 Log Selected Play"):
