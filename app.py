@@ -204,7 +204,7 @@ def fetch_stadium_weather(home_abbr: str, kickoff_iso: str) -> dict:
     except Exception:
         return {"summary": "Outdoor (N/A)", "wind_mph": 0.0, "temp_f": None, "precip": 0.0, "is_dome": False}
 
-# --- 2. NFL_DATA_PY BASELINES, USAGE FLOORS, FUNNEL TAGS & CHARTS ---
+# --- 2. NFL_DATA_PY BASELINES, L10 LINE HIT, FUNNEL TAGS & CHARTS ---
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_nfl_analytics_data(season: int) -> tuple[dict, dict, dict, dict, pd.DataFrame, pd.DataFrame]:
@@ -344,11 +344,17 @@ def load_nfl_analytics_data(season: int) -> tuple[dict, dict, dict, dict, pd.Dat
 
     return player_profiles, norm_index, dict(def_multipliers), funnel_tags, team_eff, inj_df
 
-def get_nfl_last10_chart_series(profile: dict | None, market_key: str) -> list[float]:
+def get_nfl_last10_chart_and_hit(profile: dict | None, market_key: str, line_point: float, side: str) -> tuple[list[float], str]:
     if not profile or market_key not in MARKET_TO_STAT:
-        return []
+        return [], "N/A"
     stat_col, _, _ = MARKET_TO_STAT[market_key]
-    return profile.get(f"{stat_col}_last10", [])
+    bars = profile.get(f"{stat_col}_last10", [])
+    if not bars:
+        return [], "N/A"
+    hits = sum(1 for v in bars if (side == "Over" and v > line_point) or (side == "Under" and v < line_point))
+    total = len(bars)
+    pct = int(round((hits / total) * 100))
+    return bars, f"{hits}/{total} ({pct}%)"
 
 def passes_usage_floor(profile: dict | None, market_key: str, strict_floors: bool) -> tuple[bool, str]:
     if not strict_floors or not profile:
@@ -796,7 +802,6 @@ def run_prop_scanner(
             t_imp = gl.get("home_implied") if t_abbr == h_abbr else (gl.get("away_implied") if t_abbr == a_abbr else None)
             t_spr = gl.get("home_spread") if t_abbr == h_abbr else (gl.get("away_spread") if t_abbr == a_abbr else None)
             s_mult, wx_note = compute_script_multiplier(mk, t_imp, t_spr, wind_mph, use_script_scaling)
-            last10_bars = get_nfl_last10_chart_series(prof, mk)
             opp_funnel = funnel_tags.get(o_abbr, "")
             funnel_note = opp_funnel if opp_funnel in ("🎯 Pass-Funnel Def", "🏃 Run-Funnel Def") else ""
 
@@ -804,6 +809,7 @@ def run_prop_scanner(
                 opp_sd = "Under" if sd == "Over" else "Over"
                 m_prob, proj_val, tot_mult = get_model_probability(prof, mk, pt, sd, o_abbr, def_multipliers, s_mult)
                 sim_hit = get_similar_def_hit_rate(prof, mk, pt, sd, o_abbr, def_multipliers)
+                last10_bars, l10_line_hit = get_nfl_last10_chart_and_hit(prof, mk, pt, sd)
 
                 p_info = compute_blended_probability(
                     model_prob=m_prob, sharp_side_odds=sharp_px.get(sd), sharp_opp_odds=sharp_px.get(opp_sd),
@@ -837,8 +843,8 @@ def run_prop_scanner(
                             "player": pl, "team": t_abbr or "N/A", "vs_def": o_abbr or "N/A",
                             "market": mk, "market_label": MARKET_LABELS.get(mk, mk),
                             "side": sd, "point": pt, "pick": f"{sd} {pt}", "confidence": bk_conf,
-                            "proj_mean": proj_val, "last_10": last10_bars, "sim_def_hit": sim_hit,
-                            "weather": wx.get("summary", "N/A"),
+                            "proj_mean": proj_val, "l10_hit": l10_line_hit, "last_10": last10_bars,
+                            "sim_def_hit": sim_hit, "weather": wx.get("summary", "N/A"),
                             "best_book": best_bk, "odds": best_pr, **ev_res, "alert": bk_notes
                         })
 
@@ -851,8 +857,8 @@ def run_prop_scanner(
                     prizepicks_pool.append({
                         "event_id": ev_id, "player": pl, "pick": f"{sd} {pt}", "confidence": pp_conf,
                         "market": MARKET_LABELS.get(mk, mk), "true_prob": p_info["true_prob"],
-                        "pp_edge_pct": pp_edge, "proj_mean": proj_val, "last_10": last10_bars,
-                        "sim_def_hit": sim_hit, "weather": wx.get("summary", "N/A"),
+                        "pp_edge_pct": pp_edge, "proj_mean": proj_val, "l10_hit": l10_line_hit,
+                        "last_10": last10_bars, "sim_def_hit": sim_hit, "weather": wx.get("summary", "N/A"),
                         "matchup": matchup, "source": p_info["source"],
                         "is_outlier": is_pp_out, "alert": pp_alert
                     })
@@ -866,14 +872,13 @@ def run_prop_scanner(
                     underdog_pool.append({
                         "event_id": ev_id, "player": pl, "pick": f"{sd} {pt}", "confidence": ud_conf,
                         "market": MARKET_LABELS.get(mk, mk), "true_prob": p_info["true_prob"],
-                        "ud_edge_pct": ud_edge, "proj_mean": proj_val, "last_10": last10_bars,
-                        "sim_def_hit": sim_hit, "weather": wx.get("summary", "N/A"),
+                        "ud_edge_pct": ud_edge, "proj_mean": proj_val, "l10_hit": l10_line_hit,
+                        "last_10": last10_bars, "sim_def_hit": sim_hit, "weather": wx.get("summary", "N/A"),
                         "matchup": matchup, "source": p_info["source"],
                         "is_outlier": is_ud_out, "alert": ud_alert
                     })
 
     conf_rank = {"🔥 High": 0, "✅ Medium": 1, "⚠️ Low": 2}
-    # Rank Kalshi first among single-game books, then by confidence & True Win %
     kalshi_opps.sort(key=lambda x: (0 if x["best_book"] == "kalshi" else 1, conf_rank.get(x["confidence"], 1), -x["true_prob"], -x["ev_pct"]))
     prizepicks_pool.sort(key=lambda x: (conf_rank.get(x["confidence"], 1), -x["true_prob"]))
     underdog_pool.sort(key=lambda x: (conf_rank.get(x["confidence"], 1), -x["true_prob"]))
@@ -972,6 +977,32 @@ def build_diversified_5pick_slip(pool: list[dict], max_legs: int = 5) -> list[di
             if len(slip) >= max_legs:
                 break
     return slip
+
+def render_mobile_top_cards(plays: list[dict], mode: str = "book", max_cards: int = 3):
+    """Renders mobile-native Top-Play cards with zero horizontal scrolling."""
+    clean = [p for p in plays if not p.get("is_outlier") and p.get("confidence") != "⚠️ Low"][:max_cards]
+    if not clean:
+        clean = plays[:max_cards]
+    if not clean:
+        return
+    st.markdown("#### 📱 Top Mobile Quick-Cards")
+    cols = st.columns(len(clean))
+    for col, item in zip(cols, clean):
+        with col:
+            with st.container(border=True):
+                mkt_lbl = item.get("market_label") or item.get("market", "")
+                st.markdown(f"**{item['confidence']} • {item['player']}**")
+                st.markdown(f"### {item['pick']} {mkt_lbl}")
+                if mode == "book":
+                    st.caption(f"🎯 **{item['true_prob']}% Win** | **{item['best_book'].upper()} ({item['odds']})** | +{item['ev_pct']}% EV")
+                elif mode == "pp":
+                    st.caption(f"🎯 **{item['true_prob']}% Win** | **+{item['pp_edge_pct']}% vs 54.3%**")
+                else:
+                    st.caption(f"🎯 **{item['true_prob']}% Win** | **+{item['ud_edge_pct']}% vs 55.0%**")
+                st.caption(f"📊 L10 Line: **{item.get('l10_hit', 'N/A')}** | Proj: **{item.get('proj_mean', 'N/A')}**")
+                st.caption(f"🛡️ {item.get('sim_def_hit', 'N/A')} | {item.get('weather', '')}")
+                if item.get("alert"):
+                    st.caption(f"📝 {item['alert']}")
 
 # --- 6. VISUAL COLUMN CONFIG & SIDEBAR UI ---
 
@@ -1097,7 +1128,6 @@ if scan_data:
 
 st.caption("**Confidence Legend (Probability-First):** 🔥 **High** (58.0%+ True Win %, 50%+ Sim Def Hit, No Wind/Sharp Alerts) | ✅ **Medium** (55.5%+ True Win %) | ⚠️ **Low** (Outlier, High Wind Over, Sharp Gap, or <40% Sim Def Hit)")
 
-# TABS ORDERED BY YOUR EXACT PLATFORM PRIORITY:
 tab_kalshi, tab_pp, tab_ud, tab_matchup, tab_clv = st.tabs([
     "🥇 1st: Kalshi (Priority)", "🥈 2nd: PrizePicks Flex", "🥉 3rd: Underdog Pick'em", "🏟️ Weather & Funnels", "📒 CLV & Profit"
 ])
@@ -1110,14 +1140,10 @@ with tab_kalshi:
         st.warning(f"0 Kalshi or sportsbook lines cleared {min_true_prob_pct}% Win % and +{min_ev_pct_input}% Net EV. Try lowering Min True Hit Probability (%).")
     else:
         opps = scan_data["opps"]
-        k_plays = [o for o in opps if o["best_book"] == "kalshi" and not o.get("is_outlier") and o.get("confidence") != "⚠️ Low"]
-        if k_plays:
-            tk = k_plays[0]
-            st.success(f"💎 **#1 Kalshi Top Play ({tk['confidence']}):** **{tk['player']} {tk['pick']}** ({tk['market_label']}) — True Win %: **{tk['true_prob']}%** vs Kalshi: **{tk['book_implied']}%** | Net +EV: **+{tk['ev_pct']}%** | {tk['weather']} | vs Sim Def: **{tk['sim_def_hit']}**")
-        else:
-            st.info("No clean Kalshi contracts met the filter on this slate—showing top backup sportsbook lines below.")
+        render_mobile_top_cards(opps, mode="book", max_cards=3)
+        st.markdown("#### Full Kalshi & Sportsbook Table")
         st.dataframe(
-            pd.DataFrame(opps)[["confidence", "best_book", "player", "pick", "market_label", "odds", "true_prob", "book_implied", "ev_pct", "proj_mean", "last_10", "sim_def_hit", "weather", "matchup", "alert"]],
+            pd.DataFrame(opps)[["confidence", "best_book", "player", "pick", "market_label", "odds", "true_prob", "book_implied", "ev_pct", "l10_hit", "proj_mean", "last_10", "sim_def_hit", "weather", "matchup", "alert"]],
             column_config=BOOK_VISUAL_CONFIG, use_container_width=True, hide_index=True
         )
         labels = [f"{i+1}. [{o['confidence']}] {o['best_book'].upper()}: {o['player']} {o['pick']} (@ {o['odds']}) | {o['true_prob']}% Win" for i, o in enumerate(opps)]
@@ -1133,16 +1159,17 @@ with tab_pp:
     elif not scan_data["pp_pool"]:
         st.warning(f"0 legs cleared your {min_true_prob_pct}% True Hit Probability threshold for PrizePicks.")
     else:
+        render_mobile_top_cards(scan_data["pp_pool"], mode="pp", max_cards=3)
         slip = build_diversified_5pick_slip(scan_data["pp_pool"], 5)
         if slip:
             st.markdown("#### Auto-Built PrizePicks 5-Pick Slip (One Player, One Game)")
             st.dataframe(
-                pd.DataFrame(slip)[["confidence", "player", "pick", "market", "true_prob", "pp_edge_pct", "proj_mean", "last_10", "sim_def_hit", "weather", "matchup", "alert"]],
+                pd.DataFrame(slip)[["confidence", "player", "pick", "market", "true_prob", "pp_edge_pct", "l10_hit", "proj_mean", "last_10", "sim_def_hit", "weather", "matchup", "alert"]],
                 column_config=PP_VISUAL_CONFIG, use_container_width=True, hide_index=True
             )
         st.markdown("#### All Qualifying PrizePicks Legs")
         st.dataframe(
-            pd.DataFrame(scan_data["pp_pool"])[["confidence", "player", "pick", "market", "true_prob", "pp_edge_pct", "proj_mean", "last_10", "sim_def_hit", "weather", "matchup", "source", "alert"]],
+            pd.DataFrame(scan_data["pp_pool"])[["confidence", "player", "pick", "market", "true_prob", "pp_edge_pct", "l10_hit", "proj_mean", "last_10", "sim_def_hit", "weather", "matchup", "source", "alert"]],
             column_config=PP_VISUAL_CONFIG, use_container_width=True, hide_index=True
         )
 
@@ -1153,16 +1180,17 @@ with tab_ud:
     elif not scan_data["ud_pool"]:
         st.warning("0 legs cleared Underdog's 55.0% break-even threshold on the active games.")
     else:
+        render_mobile_top_cards(scan_data["ud_pool"], mode="ud", max_cards=3)
         ud_slip = build_diversified_5pick_slip(scan_data["ud_pool"], 5)
         if ud_slip:
             st.markdown("#### Auto-Built Underdog 5-Pick Slip (One Player, One Game)")
             st.dataframe(
-                pd.DataFrame(ud_slip)[["confidence", "player", "pick", "market", "true_prob", "ud_edge_pct", "proj_mean", "last_10", "sim_def_hit", "weather", "matchup", "alert"]],
+                pd.DataFrame(ud_slip)[["confidence", "player", "pick", "market", "true_prob", "ud_edge_pct", "l10_hit", "proj_mean", "last_10", "sim_def_hit", "weather", "matchup", "alert"]],
                 column_config=UD_VISUAL_CONFIG, use_container_width=True, hide_index=True
             )
         st.markdown("#### All Qualifying Underdog Legs")
         st.dataframe(
-            pd.DataFrame(scan_data["ud_pool"])[["confidence", "player", "pick", "market", "true_prob", "ud_edge_pct", "proj_mean", "last_10", "sim_def_hit", "weather", "matchup", "source", "alert"]],
+            pd.DataFrame(scan_data["ud_pool"])[["confidence", "player", "pick", "market", "true_prob", "ud_edge_pct", "l10_hit", "proj_mean", "last_10", "sim_def_hit", "weather", "matchup", "source", "alert"]],
             column_config=UD_VISUAL_CONFIG, use_container_width=True, hide_index=True
         )
 
