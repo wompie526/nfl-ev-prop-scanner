@@ -128,13 +128,42 @@ def estimate_kalshi_fee_pct(implied_prob: float) -> float:
     p = max(0.01, min(0.99, implied_prob))
     return round(0.07 * p * (1.0 - p) * 100, 2)
 
-# --- 2. FAST ON-DEMAND ESPN NBA ANALYTICS (MPG, USG%, TS%, PACE & CHARTS) ---
+# --- 2. ESPN NBA ANALYTICS: B2B FATIGUE, TEAM INJURIES, FUNNELS & CHARTS ---
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def fetch_nba_b2b_teams(target_utc_iso: str) -> set[str]:
+    """Checks ESPN scoreboard for the day prior to the target game to detect 0-days-rest B2B teams."""
+    b2b_teams = set()
+    headers = {"User-Agent": "Mozilla/5.0"}
+    try:
+        dt = datetime.fromisoformat(target_utc_iso.replace("Z", "+00:00")) if target_utc_iso else datetime.now(timezone.utc)
+        # Convert to US/Pacific-ish game day and look 1 day prior
+        game_day = (dt - timedelta(hours=7)).date()
+        prev_day_str = (game_day - timedelta(days=1)).strftime("%Y%m%d")
+        resp = requests.get(
+            f"{ESPN_NBA_BASE}/scoreboard",
+            params={"dates": prev_day_str, "limit": 20},
+            headers=headers,
+            timeout=10,
+        )
+        if resp.status_code == 200:
+            for ev in resp.json().get("events", []):
+                for comp in ev.get("competitions", []):
+                    for c in comp.get("competitors", []):
+                        abbr = _norm_espn_abbr(c.get("team", {}).get("abbreviation", ""))
+                        if abbr:
+                            b2b_teams.add(abbr)
+    except Exception:
+        pass
+    return b2b_teams
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def load_nba_team_and_rosters() -> tuple[dict, dict, dict, pd.DataFrame]:
+def load_nba_team_and_rosters() -> tuple[dict, dict, dict, dict, pd.DataFrame]:
+    """Fast load: fetches team Pace/Def, Funnel styles, active players, and team 'Out' injury lists."""
     headers = {"User-Agent": "Mozilla/5.0"}
     team_env, team_rows, team_ids = {}, [], []
     roster_lookup, norm_index = {}, {}
+    team_out_players = defaultdict(list)
 
     try:
         t_resp = requests.get(f"{ESPN_NBA_BASE}/teams", params={"limit": 40}, headers=headers, timeout=15)
@@ -161,11 +190,24 @@ def load_nba_team_and_rosters() -> tuple[dict, dict, dict, pd.DataFrame]:
         for tid, abbr in team_ids:
             pf, pa = ppg_map.get(abbr, lg_pf), oppg_map.get(abbr, lg_pa)
             pace_est = round(99.5 * ((pf + pa) / (lg_pf + lg_pa)), 1)
+            drtg_mult = 0.5 + 0.5 * (pa / lg_pa)
+
+            if pace_est >= 101.2 and pa >= lg_pa + 1.5:
+                def_style = "🎯 Fast/Soft Def"
+            elif pa <= lg_pa - 2.5:
+                def_style = "🛡️ Tough Half-Court D"
+            else:
+                def_style = "Balanced Def"
+
             team_env[abbr] = {
                 "pace": pace_est, "drtg": round(pa, 1),
-                "pace_mult": pace_est / 99.5, "drtg_mult": 0.5 + 0.5 * (pa / lg_pa),
+                "pace_mult": pace_est / 99.5, "drtg_mult": drtg_mult,
+                "def_style": def_style,
             }
-            team_rows.append({"Team": abbr, "Pace_Est": pace_est, "Off_PPG": round(pf, 1), "Def_PPG_Allowed": round(pa, 1)})
+            team_rows.append({
+                "Team": abbr, "Pace_Est": pace_est, "Off_PPG": round(pf, 1),
+                "Def_PPG_Allowed": round(pa, 1), "Def_Style": def_style
+            })
 
             r_resp = requests.get(f"{ESPN_NBA_BASE}/teams/{tid}/roster", headers=headers, timeout=10)
             if r_resp.status_code == 200:
@@ -179,16 +221,20 @@ def load_nba_team_and_rosters() -> tuple[dict, dict, dict, pd.DataFrame]:
                 for ath in flat_athletes:
                     aid = ath.get("id")
                     fname = ath.get("fullName") or ath.get("displayName") or ""
+                    inj_list = ath.get("injuries", [])
+                    is_out = any(str(inj.get("status", "")).lower() == "out" for inj in inj_list)
+                    if fname and is_out:
+                        team_out_players[abbr].append(fname)
                     if aid and fname:
-                        roster_lookup[fname] = {"id": str(aid), "team": abbr}
+                        roster_lookup[fname] = {"id": str(aid), "team": abbr, "is_out": is_out}
                         nk = normalize_player_name(fname)
                         if nk:
                             norm_index[nk] = fname
 
         team_df = pd.DataFrame(team_rows).sort_values("Pace_Est", ascending=False) if team_rows else pd.DataFrame()
-        return roster_lookup, norm_index, team_env, team_df
+        return roster_lookup, norm_index, team_env, dict(team_out_players), team_df
     except Exception:
-        return {}, {}, {}, pd.DataFrame()
+        return {}, {}, {}, {}, pd.DataFrame()
 
 def _extract_espn_events_recursive(obj, labels_list: list[str], names_list: list[str], out_rows: list):
     if isinstance(obj, dict):
@@ -349,11 +395,12 @@ def compute_nba_environment_multiplier(
     team_abbr: str,
     opp_abbr: str,
     team_spread: float | None,
+    is_b2b: bool,
     team_env: dict,
     use_env_scaling: bool = True
-) -> tuple[float, str]:
+) -> tuple[float, list[str]]:
     if not use_env_scaling:
-        return 1.0, ""
+        return 1.0, []
 
     t_info = team_env.get(team_abbr, {})
     o_info = team_env.get(opp_abbr, {})
@@ -364,14 +411,18 @@ def compute_nba_environment_multiplier(
     drtg_mult = o_info.get("drtg_mult", 1.0)
 
     mult = combined_pace_mult * drtg_mult
-    note = ""
+    notes = []
+
+    if is_b2b:
+        mult *= 0.96
+        notes.append("B2B_FATIGUE")
 
     if team_spread is not None and abs(team_spread) >= 11.5:
         mult *= 0.94
-        note = "⚠️ Blowout Risk"
+        notes.append("⚠️ Blowout Risk")
 
-    mult = max(0.86, min(1.15, mult))
-    return round(mult, 4), note
+    mult = max(0.84, min(1.15, mult))
+    return round(mult, 4), notes
 
 def get_nba_model_probability(
     profile: dict | None,
@@ -495,7 +546,6 @@ def get_confidence_badge(
     alert: str,
     is_outlier: bool
 ) -> str:
-    """Grades confidence purely on true hit probability, defensive history, and clean injury/sharp status."""
     if is_outlier or "⚠️" in alert:
         return "⚠️ Low"
     hit_pct = None
@@ -584,6 +634,7 @@ def run_nba_prop_scanner(
     roster_lookup: dict,
     norm_index: dict,
     team_env: dict,
+    team_out_players: dict,
     selected_event_ids: list[str] | None = None
 ) -> tuple[list[dict], list[dict], list[dict], str, int, int]:
     now_utc = datetime.now(timezone.utc)
@@ -608,6 +659,7 @@ def run_nba_prop_scanner(
     markets_str = ",".join(markets)
     regions_param = "us,eu,us_ex" if "kalshi" in allowed_books else "us,eu"
     local_prof_cache = {}
+    b2b_cache = {}
 
     for ev in events:
         ev_id = ev["id"]
@@ -618,9 +670,20 @@ def run_nba_prop_scanner(
         kickoff = ev.get("commence_time", "")
         gl = lines_map.get(ev_id, {})
 
+        day_key = kickoff[:10] if kickoff else "today"
+        if day_key not in b2b_cache:
+            b2b_cache[day_key] = fetch_nba_b2b_teams(kickoff)
+        b2b_set = b2b_cache[day_key]
+
+        h_rest = "⚠️ B2B" if h_abbr in b2b_set else "Rested"
+        a_rest = "⚠️ B2B" if a_abbr in b2b_set else "Rested"
+
         slate_games.append({
             "event_id": ev_id,
             "matchup": matchup,
+            "rest_status": f"{a_abbr}: {a_rest} | {h_abbr}: {h_rest}",
+            "home_def_style": team_env.get(h_abbr, {}).get("def_style", "Balanced Def"),
+            "away_def_style": team_env.get(a_abbr, {}).get("def_style", "Balanced Def"),
             "vegas_total": gl.get("total"),
             "home_spread": gl.get("home_spread"),
             "home_pace": round(team_env.get(h_abbr, {}).get("pace", 0), 1),
@@ -679,12 +742,18 @@ def run_nba_prop_scanner(
 
             t_abbr, o_abbr = resolve_nba_teams(prof, h_abbr, a_abbr)
             t_spr = gl.get("home_spread") if t_abbr == h_abbr else (gl.get("away_spread") if t_abbr == a_abbr else None)
-            env_mult, blowout_note = compute_nba_environment_multiplier(t_abbr, o_abbr, t_spr, team_env, use_env_scaling)
+            is_b2b = bool(t_abbr and t_abbr in b2b_set)
+            env_mult, env_notes = compute_nba_environment_multiplier(t_abbr, o_abbr, t_spr, is_b2b, team_env, use_env_scaling)
 
             mpg_disp = prof.get("recent_mpg", "N/A") if prof else "N/A"
             usg_disp = f"{prof.get('usg_pct', 0)}%" if prof else "N/A"
             ts_disp = f"{prof.get('ts_pct', 0)}%" if prof else "N/A"
             last10_bars = get_last10_chart_series(prof, mk)
+
+            opp_style = team_env.get(o_abbr, {}).get("def_style", "")
+            style_note = opp_style if opp_style in ("🎯 Fast/Soft Def", "🛡️ Tough Half-Court D") else ""
+            out_mates = [m for m in team_out_players.get(t_abbr, []) if normalize_player_name(m) != normalize_player_name(pl)]
+            out_note = f"🔥 Out: {', '.join(out_mates[:2])}" if out_mates else ""
 
             for sd in ("Over", "Under"):
                 opp_sd = "Under" if sd == "Over" else "Over"
@@ -702,7 +771,19 @@ def run_nba_prop_scanner(
                 if not p_info:
                     continue
 
-                base_alert = " | ".join(filter(None, [p_info["alert"], blowout_note]))
+                side_notes = []
+                if p_info["alert"]:
+                    side_notes.append(p_info["alert"])
+                if "B2B_FATIGUE" in env_notes:
+                    side_notes.append("⚠️ B2B Fatigue" if sd == "Over" else "🔋 B2B Helps Under")
+                if "⚠️ Blowout Risk" in env_notes:
+                    side_notes.append("⚠️ Blowout Risk")
+                if style_note:
+                    side_notes.append(style_note)
+                if out_note:
+                    side_notes.append(out_note)
+
+                base_alert = " | ".join(side_notes)
                 pp_edge = round((p_info["true_prob_raw"] - PRIZEPICKS_BREAKEVEN) * 100, 2)
                 is_pp_out = pp_edge > (max_edge_cap * 100)
                 pp_alert = "⚠️ Outlier — Check Injury/Line" if is_pp_out else base_alert
@@ -726,7 +807,11 @@ def run_nba_prop_scanner(
 
                 ev_res = evaluate_sportsbook_bet(p_info, best_pr, bankroll, best_bk, 0.25, max_edge_cap, min_ev_pct, min_true_prob)
                 if ev_res:
-                    merged_alert = ev_res["alert"] or blowout_note
+                    bk_notes = [ev_res["alert"]] if ev_res["alert"] else []
+                    for n_item in side_notes:
+                        if n_item not in bk_notes:
+                            bk_notes.append(n_item)
+                    merged_alert = " | ".join(bk_notes)
                     bk_conf = get_confidence_badge(ev_res["true_prob"], sim_hit, merged_alert, ev_res["is_outlier"])
                     opportunities.append({
                         "event_id": ev_id, "commence_time": kickoff, "matchup": matchup,
@@ -739,7 +824,6 @@ def run_nba_prop_scanner(
                     })
 
     conf_rank = {"🔥 High": 0, "✅ Medium": 1, "⚠️ Low": 2}
-    # Sort primarily by confidence tier, then strictly by highest True Win %
     opportunities.sort(key=lambda x: (conf_rank.get(x["confidence"], 1), -x["true_prob"], -x["ev_pct"]))
     prizepicks_pool.sort(key=lambda x: (conf_rank.get(x["confidence"], 1), -x["true_prob"]))
     return opportunities, prizepicks_pool, slate_games, credits_left, skipped_far, filtered_bench
@@ -876,10 +960,10 @@ with st.sidebar:
         default=["kalshi", "draftkings", "fanduel"]
     )
     hours_ahead = st.slider("Slate Window (Hours)", 6, 48, 24, 6)
-    use_env_scaling = st.checkbox("Use Pace, DRtg & Blowout Scaling", value=True)
+    use_env_scaling = st.checkbox("Use Pace, DRtg, B2B & Blowout Scaling", value=True)
     require_pinnacle = st.checkbox("Require Pinnacle Sharp Line", value=True)
 
-roster_lookup, norm_index, team_env, team_df = load_nba_team_and_rosters()
+roster_lookup, norm_index, team_env, team_out_players, team_df = load_nba_team_and_rosters()
 sample_status = ""
 if roster_lookup:
     test_name = "Trae Young" if "Trae Young" in roster_lookup else next(iter(roster_lookup.keys()))
@@ -920,9 +1004,9 @@ if n_games > 0:
 
 with st.expander("⏱️ 60-Second Pre-Bet NBA Checklist", expanded=False):
     st.markdown(f"""
-    1. **30-Min Starting Lineups (15s):** Confirm star teammates are active—if a 28%+ USG star is ruled OUT late, abort Unders on remaining starters.
-    2. **Blowout Check (10s):** Avoid star Overs when the spread is **11.5+ points** (4th-quarter bench risk).
-    3. **Back-to-Back Fatigue (10s):** Check if the team played last night before taking heavy minutes/points Overs.
+    1. **30-Min Starting Lineups (15s):** Check `🔥 Out:` usage boost tags—never bet Unders on remaining starters when a 25%+ USG star sits.
+    2. **Back-to-Back & Blowout Check (10s):** Avoid star Overs on `⚠️ B2B Fatigue` (0 days rest) or **`11.5+` point** blowout spreads.
+    3. **Pace & Funnel Style (10s):** Favor Overs against `🎯 Fast/Soft Def` and Unders against `🛡️ Tough Half-Court D`.
     4. **One Player, One Slip (15s):** Never repeat the same player across multiple **${unit_stake:.2f}** 5-Pick Flex slips.
     5. **Sharp Line Direction (10s):** Confirm Pinnacle is **-130 or shorter** toward our pick (high probability).
     """)
@@ -938,13 +1022,13 @@ if st.button("🚀 2. Run High-Probability NBA Scan", type="primary", use_contai
             st.info("⚡ Loaded from 15-minute cache (0 API credits used).")
             st.session_state["last_nba_scan"] = hit["data"]
         else:
-            with st.spinner("Scanning NBA lines & ranking by highest True Hit Probability..."):
+            with st.spinner("Scanning NBA lines, B2B rest status, injury usage boosts & True Hit Probabilities..."):
                 try:
                     opps, pp_p, s_g, creds, skip_f, filt_b = run_nba_prop_scanner(
                         api_key, bankroll, hours_ahead, model_weight, selected_markets, selected_books,
                         require_pinnacle, use_env_scaling, strict_mpg_floor, min_mpg_val,
                         min_true_prob_pct / 100.0, max_edge_cap_pct / 100.0, min_ev_pct_input / 100.0,
-                        roster_lookup, norm_index, team_env, selected_event_ids or None
+                        roster_lookup, norm_index, team_env, team_out_players, selected_event_ids or None
                     )
                     res_pkg = {"opps": opps, "pp_pool": pp_p, "slate_games": s_g, "credits": creds, "filtered_bench": filt_b}
                     st.session_state["nba_cache"][c_key] = {"ts": time.time(), "data": res_pkg}
@@ -960,10 +1044,10 @@ if scan_data:
     m3.metric("Low-MPG Bench Filtered", scan_data["filtered_bench"])
     m4.metric("API Credits Left", scan_data["credits"])
 
-st.caption("**Confidence Legend (Probability-First):** 🔥 **High** (58.0%+ True Win %, 50%+ Sim Def Hit, No Alerts) | ✅ **Medium** (55.5%+ True Win %) | ⚠️ **Low** (Outlier, Blowout/Sharp Gap, or <40% Sim Def Hit)")
+st.caption("**Confidence Legend (Probability-First):** 🔥 **High** (58.0%+ True Win %, 50%+ Sim Def Hit, No B2B/Blowout/Sharp Alerts) | ✅ **Medium** (55.5%+ True Win %) | ⚠️ **Low** (Outlier, B2B Over, Blowout Risk, Sharp Gap, or <40% Sim Def Hit)")
 
 tab_pp, tab_kalshi, tab_env, tab_clv = st.tabs([
-    "🎯 PrizePicks 5-Pick Flex", "📈 Kalshi & Sportsbook High-Prob", "⚡ Pace, DRtg & Spreads", "📒 NBA CLV & Profit"
+    "🎯 PrizePicks 5-Pick Flex", "📈 Kalshi & Sportsbook High-Prob", "⚡ Pace, B2B Rest & Funnels", "📒 NBA CLV & Profit"
 ])
 
 with tab_pp:
@@ -1010,10 +1094,10 @@ with tab_kalshi:
 
 with tab_env:
     if scan_data and scan_data["slate_games"]:
-        st.markdown("#### Tonight's NBA Slate Pace & Blowout Spreads")
+        st.markdown("#### Tonight's NBA Slate Pace, B2B Rest & Funnel Styles")
         st.dataframe(pd.DataFrame(scan_data["slate_games"]), use_container_width=True, hide_index=True)
     if not team_df.empty:
-        st.markdown("#### League Pace & Defensive Ratings")
+        st.markdown("#### League Pace & Defensive Funnel Profiles")
         st.dataframe(team_df, use_container_width=True, hide_index=True)
 
 with tab_clv:
