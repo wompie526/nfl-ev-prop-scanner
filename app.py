@@ -81,26 +81,86 @@ MARKET_LABELS = {
     "player_reception_tds": "Rec TDs",
 }
 
-# --- 0. SECRETS & API KEY LOADER ---
+# --- 0. MULTI-KEY SECRETS LOADER & AUTOMATIC FAILOVER POOL ---
 
-def load_api_key_from_secrets() -> str:
-    candidate_keys = ["ODDS_API_KEY", "odds_api_key", "API_KEY", "api_key", "THE_ODDS_API_KEY"]
+def load_api_keys_from_secrets() -> list[str]:
+    """Loads up to 3+ Odds API keys from Streamlit secrets or environment variables."""
+    keys = []
+    candidate_names = [
+        "ODDS_API_KEY", "ODDS_API_KEY_1", "ODDS_API_KEY_2", "ODDS_API_KEY_3",
+        "odds_api_key", "odds_api_key_1", "odds_api_key_2", "odds_api_key_3",
+        "API_KEY", "API_KEY_1", "API_KEY_2", "API_KEY_3", "THE_ODDS_API_KEY"
+    ]
     try:
-        for k in candidate_keys:
-            if k in st.secrets and str(st.secrets[k]).strip():
-                return str(st.secrets[k]).strip()
-        if len(st.secrets) == 1:
-            only_val = list(st.secrets.values())[0]
-            if isinstance(only_val, str) and only_val.strip():
-                return only_val.strip()
+        for k in candidate_names:
+            if k in st.secrets:
+                val = str(st.secrets[k]).strip()
+                if val and val not in keys:
+                    keys.append(val)
+        for k, v in st.secrets.items():
+            if isinstance(v, str) and v.strip() and v.strip() not in keys and "key" in k.lower():
+                keys.append(v.strip())
     except Exception:
         pass
 
-    for k in candidate_keys:
+    for k in candidate_names:
         env_val = os.environ.get(k, "").strip()
-        if env_val:
-            return env_val
-    return ""
+        if env_val and env_val not in keys:
+            keys.append(env_val)
+    return keys
+
+def parse_api_keys(raw_input: str) -> list[str]:
+    """Parses comma/newline separated keys or falls back to Streamlit secrets."""
+    parsed = [k.strip() for k in re.split(r"[,\n;]+", raw_input or "") if k.strip()]
+    return parsed if parsed else load_api_keys_from_secrets()
+
+class OddsApiKeyPool:
+    """Rotates automatically across multiple API keys when one runs out of credits."""
+    def __init__(self, keys: list[str], min_reserve: int = 2):
+        self.keys = [k for k in keys if k]
+        self.min_reserve = min_reserve
+        self.idx = 0
+        self.credits_map: dict[int, str] = {}
+
+    def has_keys(self) -> bool:
+        return len(self.keys) > 0
+
+    def get(self, url: str, params: dict, timeout: int = 15) -> requests.Response | None:
+        if not self.keys:
+            return None
+        last_resp = None
+        while self.idx < len(self.keys):
+            cur_key = self.keys[self.idx]
+            req_params = {**params, "apiKey": cur_key}
+            resp = requests.get(url, params=req_params, timeout=timeout)
+            last_resp = resp
+            rem_header = resp.headers.get("x-requests-remaining")
+            if rem_header is not None:
+                self.credits_map[self.idx] = str(rem_header)
+
+            # Check if quota exhausted or unauthorized -> switch to next key
+            if resp.status_code in (401, 402, 429) or "OUT_OF_USAGE_CREDITS" in resp.text:
+                self.credits_map[self.idx] = "0"
+                self.idx += 1
+                continue
+
+            if resp.status_code == 200:
+                try:
+                    if rem_header is not None and int(rem_header) <= self.min_reserve and (self.idx + 1) < len(self.keys):
+                        self.idx += 1
+                except Exception:
+                    pass
+                return resp
+
+            return resp
+        return last_resp
+
+    def status_summary(self) -> str:
+        if not self.keys:
+            return "No Keys"
+        active_num = min(self.idx + 1, len(self.keys))
+        rem = self.credits_map.get(min(self.idx, len(self.keys) - 1), "N/A")
+        return f"Key #{active_num}/{len(self.keys)} ({rem} left)"
 
 # --- 1. NAME NORMALIZATION & ODDS UTILITIES ---
 
@@ -616,29 +676,29 @@ def get_confidence_badge(
         return "🔥 High"
     return "✅ Medium"
 
-# --- 4. CREDIT-OPTIMIZED ODDS API HELPERS ---
+# --- 4. CREDIT-OPTIMIZED ODDS API HELPERS (WITH KEY ROTATION) ---
 
-def fetch_upcoming_events_free(api_key: str, hours_ahead: int) -> tuple[list[dict], str]:
+def fetch_upcoming_events_free(pool: OddsApiKeyPool, hours_ahead: int) -> tuple[list[dict], str]:
     now_utc = datetime.now(timezone.utc)
     cutoff_utc = now_utc + timedelta(hours=hours_ahead)
     time_from = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
     time_to = cutoff_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
     events_url = "/".join([ODDS_API_BASE, "v4", "sports", "americanfootball_nfl", "events"])
 
-    resp = requests.get(
+    resp = pool.get(
         events_url,
-        params={"apiKey": api_key, "commenceTimeFrom": time_from, "commenceTimeTo": time_to},
+        params={"commenceTimeFrom": time_from, "commenceTimeTo": time_to},
         timeout=15
     )
-    if resp.status_code != 200:
-        raise RuntimeError(f"Odds API returned status {resp.status_code}: {resp.text[:200]}")
+    if resp is None or resp.status_code != 200:
+        code = resp.status_code if resp else "N/A"
+        txt = resp.text[:200] if resp else "No API keys configured"
+        raise RuntimeError(f"Odds API returned status {code}: {txt}")
 
-    credits = resp.headers.get("x-requests-remaining", "N/A")
-    return resp.json(), str(credits)
+    return resp.json(), pool.status_summary()
 
-def fetch_game_lines(api_key: str, time_from: str, time_to: str, event_ids_filter: set[str] | None = None) -> tuple[dict, str]:
+def fetch_game_lines(pool: OddsApiKeyPool, time_from: str, time_to: str, event_ids_filter: set[str] | None = None) -> tuple[dict, str]:
     params = {
-        "apiKey": api_key,
         "regions": "us,eu",
         "markets": "spreads,totals",
         "oddsFormat": "american",
@@ -649,10 +709,9 @@ def fetch_game_lines(api_key: str, time_from: str, time_to: str, event_ids_filte
         params["eventIds"] = ",".join(event_ids_filter)
 
     odds_url = "/".join([ODDS_API_BASE, "v4", "sports", "americanfootball_nfl", "odds"])
-    resp = requests.get(odds_url, params=params, timeout=15)
-    credits = resp.headers.get("x-requests-remaining", "N/A")
-    if resp.status_code != 200:
-        return {}, str(credits)
+    resp = pool.get(odds_url, params=params, timeout=15)
+    if resp is None or resp.status_code != 200:
+        return {}, pool.status_summary()
 
     game_lines = {}
     for ev in resp.json():
@@ -691,9 +750,9 @@ def fetch_game_lines(api_key: str, time_from: str, time_to: str, event_ids_filte
             "away_implied": away_imp
         }
 
-    return game_lines, str(credits)
+    return game_lines, pool.status_summary()
 def run_prop_scanner(
-    api_key: str,
+    key_pool: OddsApiKeyPool,
     bankroll: float,
     hours_ahead: int,
     model_weight: float,
@@ -718,15 +777,15 @@ def run_prop_scanner(
     time_from = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
     time_to = cutoff_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    events, credits_left = fetch_upcoming_events_free(api_key, hours_ahead)
+    events, _ = fetch_upcoming_events_free(key_pool, hours_ahead)
     if selected_event_ids:
         events = [e for e in events if e["id"] in selected_event_ids]
 
     event_id_set = {e["id"] for e in events} if events else None
-    game_lines_map, credits_left = (
-        fetch_game_lines(api_key, time_from, time_to, event_id_set)
+    game_lines_map, _ = (
+        fetch_game_lines(key_pool, time_from, time_to, event_id_set)
         if (use_script_scaling and events)
-        else ({}, credits_left)
+        else ({}, "")
     )
 
     kalshi_opps, prizepicks_pool, underdog_pool, slate_games = [], [], [], []
@@ -764,22 +823,15 @@ def run_prop_scanner(
             except Exception:
                 pass
 
-        try:
-            if int(credits_left) <= 10:
-                break
-        except Exception:
-            pass
-
         ev_odds_url = "/".join([ODDS_API_BASE, "v4", "sports", "americanfootball_nfl", "events", ev_id, "odds"])
-        resp = requests.get(
+        resp = key_pool.get(
             ev_odds_url,
-            params={"apiKey": api_key, "regions": regions_param, "markets": markets_str, "oddsFormat": "american"},
+            params={"regions": regions_param, "markets": markets_str, "oddsFormat": "american"},
             timeout=15
         )
-        if resp.status_code != 200:
+        if resp is None or resp.status_code != 200:
             continue
 
-        credits_left = resp.headers.get("x-requests-remaining", credits_left)
         grouped = defaultdict(lambda: defaultdict(dict))
         for bk in resp.json().get("bookmakers", []):
             b_key = bk["key"]
@@ -882,7 +934,7 @@ def run_prop_scanner(
     kalshi_opps.sort(key=lambda x: (0 if x["best_book"] == "kalshi" else 1, conf_rank.get(x["confidence"], 1), -x["true_prob"], -x["ev_pct"]))
     prizepicks_pool.sort(key=lambda x: (conf_rank.get(x["confidence"], 1), -x["true_prob"]))
     underdog_pool.sort(key=lambda x: (conf_rank.get(x["confidence"], 1), -x["true_prob"]))
-    return kalshi_opps, prizepicks_pool, underdog_pool, slate_games, str(credits_left), skipped_far, filtered_backups
+    return kalshi_opps, prizepicks_pool, underdog_pool, slate_games, key_pool.status_summary(), skipped_far, filtered_backups
 
 # --- 5. CSV LOGGING & CLV HELPERS ---
 
@@ -919,7 +971,7 @@ def log_play_to_csv(play: dict, custom_stake: float | None = None):
     }
     pd.concat([df, pd.DataFrame([row])], ignore_index=True).to_csv(LOG_FILE, index=False)
 
-def update_closing_lines(api_key: str) -> int:
+def update_closing_lines(key_pool: OddsApiKeyPool) -> int:
     if not os.path.exists(LOG_FILE):
         return 0
     df = load_or_init_log()
@@ -930,12 +982,12 @@ def update_closing_lines(api_key: str) -> int:
     for ev_id, grp in pending.groupby("event_id"):
         mkts = ",".join(grp["market"].unique())
         close_url = "/".join([ODDS_API_BASE, "v4", "sports", "americanfootball_nfl", "events", ev_id, "odds"])
-        r = requests.get(
+        r = key_pool.get(
             close_url,
-            params={"apiKey": api_key, "regions": "eu", "markets": mkts, "oddsFormat": "american"},
+            params={"regions": "eu", "markets": mkts, "oddsFormat": "american"},
             timeout=15
         )
-        if r.status_code != 200:
+        if r is None or r.status_code != 200:
             continue
         pin = next((b for b in r.json().get("bookmakers", []) if b["key"] == "pinnacle"), None)
         if not pin:
@@ -979,7 +1031,6 @@ def build_diversified_5pick_slip(pool: list[dict], max_legs: int = 5) -> list[di
     return slip
 
 def render_mobile_top_cards(plays: list[dict], mode: str = "book", max_cards: int = 3):
-    """Renders mobile-native Top-Play cards with zero horizontal scrolling."""
     clean = [p for p in plays if not p.get("is_outlier") and p.get("confidence") != "⚠️ Low"][:max_cards]
     if not clean:
         clean = plays[:max_cards]
@@ -1026,7 +1077,16 @@ UD_VISUAL_CONFIG = {
 
 with st.sidebar:
     st.header("⚙️ Kalshi • PrizePicks • Underdog")
-    api_key = st.text_input("The Odds API Key", value=load_api_key_from_secrets(), type="password")
+    secret_keys = load_api_keys_from_secrets()
+    raw_keys_input = st.text_input(
+        "Odds API Keys (comma-separated or in Secrets)",
+        value=",".join(secret_keys),
+        type="password",
+        help="Add ODDS_API_KEY_1, ODDS_API_KEY_2, ODDS_API_KEY_3 in Streamlit Secrets for auto-failover."
+    )
+    active_keys = parse_api_keys(raw_keys_input)
+    st.caption(f"🔑 **{len(active_keys)} API key(s)** loaded in auto-failover pool.")
+
     bankroll = st.number_input("Bankroll ($)", min_value=5.0, value=10.0, step=5.0)
     heat_check = st.toggle("🔥 Post-Win Heat Check ($5 Unit)", value=False)
     unit_stake = 5.0 if heat_check else 2.0
@@ -1061,13 +1121,13 @@ st.session_state.setdefault("scan_cache", {})
 c1, c2 = st.columns([1, 2])
 with c1:
     if st.button("📋 1. Load Upcoming Games (0 Credits)", use_container_width=True):
-        if not api_key:
-            st.error("Enter your Odds API key in the sidebar.")
+        if not active_keys:
+            st.error("Enter at least one Odds API key in the sidebar or Secrets.")
         else:
             try:
-                evs, creds = fetch_upcoming_events_free(api_key, hours_ahead)
+                evs, key_stat = fetch_upcoming_events_free(OddsApiKeyPool(active_keys), hours_ahead)
                 st.session_state["slate_events"] = evs
-                st.success(f"Loaded {len(evs)} games (Credits left: {creds})")
+                st.success(f"Loaded {len(evs)} games ({key_stat})")
             except Exception as e:
                 st.error(f"Error: {e}")
 
@@ -1082,7 +1142,7 @@ with c2:
 n_games = len(selected_event_ids) if selected_event_ids else len(st.session_state["slate_events"])
 if n_games > 0:
     est = (1 if use_script_scaling else 0) + (n_games * len(selected_markets))
-    st.caption(f"💳 Estimated scan cost: **~{est} credits** (48h cutoff, free Open-Meteo wind check & 15-min cache active).")
+    st.caption(f"💳 Estimated scan cost: **~{est} credits** (Auto-rotates across {len(active_keys)} key(s) if credits run out).")
 
 with st.expander("⏱️ 60-Second Pre-Bet Sunday Checklist", expanded=False):
     st.markdown(f"""
@@ -1094,8 +1154,8 @@ with st.expander("⏱️ 60-Second Pre-Bet Sunday Checklist", expanded=False):
     """)
 
 if st.button("🚀 2. Run Kalshi -> PrizePicks -> Underdog Scan", type="primary", use_container_width=True):
-    if not api_key or not selected_markets:
-        st.error("Ensure API key is set and at least one market is selected.")
+    if not active_keys or not selected_markets:
+        st.error("Ensure at least one API key is set and at least one market is selected.")
     else:
         c_key = (tuple(sorted(selected_event_ids)), tuple(sorted(selected_markets)), tuple(sorted(selected_books)),
                  hours_ahead, use_script_scaling, strict_usage_floors, model_weight, min_true_prob_pct, min_ev_pct_input)
@@ -1104,15 +1164,15 @@ if st.button("🚀 2. Run Kalshi -> PrizePicks -> Underdog Scan", type="primary"
             st.info("⚡ Loaded from 15-minute cache (0 API credits used).")
             st.session_state["last_scan"] = hit["data"]
         else:
-            with st.spinner("Scanning Kalshi (1st), PrizePicks (2nd) & Underdog (3rd) by True Hit Probability..."):
+            with st.spinner("Scanning Kalshi (1st), PrizePicks (2nd) & Underdog (3rd) with auto-key failover..."):
                 try:
-                    k_opps, pp_p, ud_p, s_g, creds, skip_f, filt_b = run_prop_scanner(
-                        api_key, bankroll, hours_ahead, model_weight, selected_markets, selected_books,
+                    k_opps, pp_p, ud_p, s_g, key_stat, skip_f, filt_b = run_prop_scanner(
+                        OddsApiKeyPool(active_keys), bankroll, hours_ahead, model_weight, selected_markets, selected_books,
                         require_pinnacle, use_script_scaling, strict_usage_floors, min_true_prob_pct / 100.0,
                         max_edge_cap_pct / 100.0, min_ev_pct_input / 100.0, 0.10,
                         player_profiles, norm_index, def_multipliers, funnel_tags, selected_event_ids or None
                     )
-                    res_pkg = {"opps": k_opps, "pp_pool": pp_p, "ud_pool": ud_p, "slate_games": s_g, "credits": creds, "filtered_backups": filt_b}
+                    res_pkg = {"opps": k_opps, "pp_pool": pp_p, "ud_pool": ud_p, "slate_games": s_g, "credits": key_stat, "filtered_backups": filt_b}
                     st.session_state["scan_cache"][c_key] = {"ts": time.time(), "data": res_pkg}
                     st.session_state["last_scan"] = res_pkg
                 except Exception as e:
@@ -1124,7 +1184,7 @@ if scan_data:
     m1.metric("🥇 1st: Kalshi / Books", len(scan_data["opps"]))
     m2.metric("🥈 2nd: PrizePicks", len(scan_data["pp_pool"]))
     m3.metric("🥉 3rd: Underdog", len(scan_data["ud_pool"]))
-    m4.metric("API Credits Left", scan_data["credits"])
+    m4.metric("Active Key Status", scan_data["credits"])
 
 st.caption("**Confidence Legend (Probability-First):** 🔥 **High** (58.0%+ True Win %, 50%+ Sim Def Hit, No Wind/Sharp Alerts) | ✅ **Medium** (55.5%+ True Win %) | ⚠️ **Low** (Outlier, High Wind Over, Sharp Gap, or <40% Sim Def Hit)")
 
@@ -1208,8 +1268,8 @@ with tab_matchup:
 
 with tab_clv:
     if st.button("🔄 Fetch Pinnacle Closing Lines"):
-        if api_key:
-            st.success(f"Updated {update_closing_lines(api_key)} closing lines.")
+        if active_keys:
+            st.success(f"Updated {update_closing_lines(OddsApiKeyPool(active_keys))} closing lines.")
     log_df = load_or_init_log()
     if log_df.empty:
         st.info("No bets logged yet.")
